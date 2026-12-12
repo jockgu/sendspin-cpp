@@ -34,6 +34,7 @@
 #include "platform/base64.h"
 #include "platform/crypto.h"
 #include "record_store.h"
+#include "record_test_helpers.h"
 #include "sendspin/config.h"
 #include "test_util.h"
 
@@ -54,7 +55,6 @@ extern "C" {
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -74,7 +74,7 @@ using namespace sendspin;  // NOLINT(google-build-using-namespace): test-local c
 /// Returns: initiator cipher pair, responder NoiseSession, and server_id (public key).
 struct InitialHandshakeResult {
     CipherPair initiator;
-    std::unique_ptr<NoiseSession> responder_session;
+    std::optional<NoiseSession> responder_session;
     std::array<uint8_t, 32> responder_h{};  // handshake hash from the responder side
     std::array<uint8_t, 32> psk{};
     std::string psk_id;
@@ -95,12 +95,13 @@ static std::optional<InitialHandshakeResult> run_initial_handshake(const std::st
     rec.psk_id = r.psk_id;
     rec.psk = r.psk;
     rec.server_id = r.server_id.peer_id();
-    rs.store_record_superseding(std::move(rec), {});
+    rs.store_record_superseding(PairingRecord(rec), {});
 
     // Run initial handshake via NoiseHandshake state machine
     TestArena arena;
     NoiseHandshake nh(r.client_id, rs, suite_name.c_str(), arena);
-    std::string client_init = nh.build_client_init();
+    std::optional<NoiseHandshakeResult> completed;
+    std::string client_init(nh.build_client_init());
     if (client_init.empty()) { return std::nullopt; }
 
     // Build server/init and derive prologue
@@ -113,11 +114,12 @@ static std::optional<InitialHandshakeResult> run_initial_handshake(const std::st
     std::string prologue_str = client_init + server_init_text;
 
     std::string captured_msg2;
-    auto send_fn = [&captured_msg2](const std::string& text) -> bool {
-        captured_msg2 = text;
+    auto send_fn = [&captured_msg2](const JsonDocument& msg) -> bool {
+        captured_msg2 = to_text(msg);
         return true;
     };
-    EXPECT_EQ(nh.on_text_frame(server_init_text, send_fn), HandshakeFrameResult::NEED_MORE);
+    EXPECT_EQ(nh.on_text_frame(server_init_text, send_fn, completed),
+              HandshakeFrameResult::NEED_MORE);
 
     // Build initiator msg1
     const uint8_t* prologue = reinterpret_cast<const uint8_t*>(prologue_str.data());
@@ -134,7 +136,7 @@ static std::optional<InitialHandshakeResult> run_initial_handshake(const std::st
         return std::nullopt;
     }
 
-    EXPECT_EQ(nh.on_text_frame(msg1_text, send_fn), HandshakeFrameResult::COMPLETE);
+    EXPECT_EQ(nh.on_text_frame(msg1_text, send_fn, completed), HandshakeFrameResult::COMPLETE);
     if (captured_msg2.empty()) { return std::nullopt; }
 
     // Initiator reads msg2
@@ -160,10 +162,9 @@ static std::optional<InitialHandshakeResult> run_initial_handshake(const std::st
         return std::nullopt;
     }
 
-    auto outcome = nh.take_result();
-    if (!outcome.has_value() || !outcome->session) { return std::nullopt; }
-    r.responder_h = outcome->session->handshake_hash();
-    r.responder_session = std::move(outcome->session);
+    if (!completed.has_value()) { return std::nullopt; }
+    r.responder_h = completed->session.handshake_hash();
+    r.responder_session = std::move(completed->session);
 
     return r;
 }
@@ -182,7 +183,7 @@ static std::vector<uint8_t> msg1_bytes_of(const std::string& envelope) {
         ADD_FAILURE() << "the msg1 envelope carries no readable payload.data";
         return {};
     }
-    return std::move(bytes.value());
+    return {bytes->data(), bytes->data() + bytes->size()};
 }
 
 // raw_encrypt() / raw_decrypt() (from noise_test_helpers.h) encrypt/decrypt one frame with a raw
@@ -205,7 +206,7 @@ static std::vector<uint8_t> msg1_bytes_of(const std::string& envelope) {
 /// @return New initiator cipher pair + new responder session on success, or nullopt.
 struct RehandshakeResult {
     CipherPair initiator;
-    std::unique_ptr<NoiseSession> responder_session;
+    std::optional<NoiseSession> responder_session;
     std::array<uint8_t, 32> new_h{};  // new handshake hash
 };
 
@@ -234,27 +235,19 @@ static std::optional<RehandshakeResult> run_rehandshake(
         return std::nullopt;
     }
 
-    auto result = run_rehandshake_msg1(msg1_bytes_of(msg1_json), init.server_id.peer_id(),
-                                       init.client_id, rs, suite_name.c_str(), prior_h, TestArena());
+    std::vector<uint8_t> msg1_bytes = msg1_bytes_of(msg1_json);
+    auto result =
+        run_rehandshake_msg1(msg1_bytes, id_text(init.server_id.peer_id()), init.client_id, rs,
+                             suite_name.c_str(), prior_h, TestArena());
     if (!result.has_value()) {
         ADD_FAILURE() << "run_rehandshake_msg1 returned nullopt";
         return std::nullopt;
     }
+    // The PSK the re-handshake resolved, which becomes the connection's psk_id.
+    EXPECT_EQ(result->psk_id.view(), rehs_psk_id);
 
-    // msg2_text is already in the result: a noise/handshake JSON envelope wrapping msg2.
-    // The initiator reads msg2 from it.
-    JsonDocument msg2_doc;
-    if (deserializeJson(msg2_doc, result->msg2_text)) {
-        ADD_FAILURE() << "failed to parse msg2_text JSON";
-        return std::nullopt;
-    }
-    const char* msg2_b64 = msg2_doc["payload"]["data"] | "";
-    auto msg2_bytes_opt = b64url_decode(msg2_b64);
-    if (!msg2_bytes_opt.has_value() || msg2_bytes_opt->empty()) {
-        ADD_FAILURE() << "failed to decode msg2 bytes";
-        return std::nullopt;
-    }
-    auto& msg2_bytes = *msg2_bytes_opt;
+    // The result carries msg2's Noise bytes; the initiator reads them directly.
+    NoiseMsg2& msg2_bytes = result->msg2_bytes;
 
     std::vector<uint8_t> msg2_payload_buf(4096);
     NoiseBuffer msg2_in;
@@ -278,7 +271,7 @@ static std::optional<RehandshakeResult> run_rehandshake(
         return std::nullopt;
     }
 
-    rr.new_h = result->session->handshake_hash();
+    rr.new_h = result->session.handshake_hash();
     rr.responder_session = std::move(result->session);
     return rr;
 }
@@ -294,9 +287,9 @@ static void check_session_roundtrip(CipherPair& init_pair, NoiseSession& respond
     {
         auto ct = raw_encrypt(init_pair.send_cs, plaintext);
         ASSERT_FALSE(ct.empty());
-        size_t pt_len = responder_session.decrypt(ct.data(), ct.size());
-        ASSERT_GT(pt_len, 0u);
-        ct.resize(pt_len);
+        const std::optional<size_t> pt_len = responder_session.decrypt(ct.data(), ct.size());
+        ASSERT_TRUE(pt_len.has_value());
+        ct.resize(*pt_len);
         EXPECT_EQ(ct, plaintext) << "Initiator->Responder round-trip failed";
     }
     // Responder -> Initiator (responder.encrypt, initiator.recv_cs)
@@ -349,7 +342,7 @@ TEST(NoiseRehandshake, RehandshakeRotatesKeys_ChaChaPoly) {
         rec.psk_id = rehs_psk_id;
         rec.psk = rehs_psk;
         rec.server_id = init.server_id.peer_id();
-        rs.store_record_superseding(std::move(rec), {});
+        rs.store_record_superseding(PairingRecord(rec), {});
 
         auto rr_opt = run_rehandshake(suite, init, rs, rehs_psk, rehs_psk_id);
         ASSERT_TRUE(rr_opt.has_value()) << "re-handshake failed";
@@ -363,7 +356,7 @@ TEST(NoiseRehandshake, RehandshakeRotatesKeys_ChaChaPoly) {
         // Ciphertext from the old session must not decrypt under the new one: keys rotated.
         std::vector<uint8_t> old_ct = raw_encrypt(init.initiator.send_cs, plaintext);
         ASSERT_FALSE(old_ct.empty());
-        EXPECT_EQ(rr.responder_session->decrypt(old_ct.data(), old_ct.size()), 0u);
+        EXPECT_FALSE(rr.responder_session->decrypt(old_ct.data(), old_ct.size()).has_value());
     }
 }
 
@@ -396,8 +389,10 @@ TEST(NoiseRehandshake, UnknownPskIdAborts) {
     ASSERT_FALSE(msg1_json.empty());
 
     // run_rehandshake_msg1 must return nullopt (unknown psk_id).
-    auto result = run_rehandshake_msg1(msg1_bytes_of(msg1_json), init.server_id.peer_id(),
-                                       init.client_id, empty_rs, suite.c_str(), prior_h, TestArena());
+    std::vector<uint8_t> msg1_bytes = msg1_bytes_of(msg1_json);
+    auto result =
+        run_rehandshake_msg1(msg1_bytes, id_text(init.server_id.peer_id()), init.client_id,
+                             empty_rs, suite.c_str(), prior_h, TestArena());
     EXPECT_FALSE(result.has_value())
         << "run_rehandshake_msg1 should fail with an unknown psk_id";
 }

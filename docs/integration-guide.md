@@ -13,7 +13,7 @@ Integration follows this pattern:
 5. Wire listeners and providers to the client and roles
 6. Start the server and run the main loop
 
-The only role with a required callback is the player role (`on_audio_write`). All other listener methods have default no-op implementations.
+The only role with a callback to implement is the player role (`on_audio_output()`). All other listener methods have default no-op implementations.
 
 ## Headers
 
@@ -91,19 +91,7 @@ auto& player = client.add_player(std::move(player_config));
 
 Each `AudioSupportedFormatObject` declares a codec/channels/sample_rate/bit_depth combination. The server selects from these when establishing an audio stream. The list must include at least one `FLAC` or `PCM` entry, since those are the codecs every server supports; `client.start()` fails and logs if it does not. `OPUS` is optional and needs a build with the Opus decoder (`SENDSPIN_ENABLE_OPUS`, on by default); `client.start()` also fails on an `OPUS` entry without it.
 
-The stream parameters negotiated by the server are available via `get_current_stream_params()`, which returns a `ServerPlayerStreamObject` with these fields:
-
-| Field | Type | Description |
-|---|---|---|
-| `codec` | `std::optional<SendspinCodecFormat>` | Audio codec |
-| `sample_rate` | `std::optional<uint32_t>` | Sample rate in Hz |
-| `channels` | `std::optional<uint8_t>` | Number of channels |
-| `bit_depth` | `std::optional<uint8_t>` | Bits per sample |
-| `codec_header` | `std::optional<std::string>` | Codec-specific header data |
-
-Call `is_complete()` on the object to check that `codec`, `sample_rate`, `channels`, and
-`bit_depth` all have values. `codec_header` is not part of that check, so it can still be
-`nullopt` when `is_complete()` returns true.
+The format of the decoded audio comes with each write to the listener (see [PlayerRoleListener](#playerrolelistener-required-if-using-player-role)).
 
 ### Controller Role (Playback Commands)
 
@@ -115,10 +103,12 @@ auto& controller = client.add_controller();
 
 ### Metadata Role (Track Information)
 
-Receives track metadata (title, artist, album, progress, etc.) from the server.
+Receives track metadata (title, artist, album, progress, etc.) from the server. Takes an optional configuration struct with a flag per text field, all kept by default; a field turned off reaches the listener without a value and costs no storage.
 
 ```cpp
-auto& metadata = client.add_metadata();
+auto& metadata = client.add_metadata();  // Every text field
+// Or only what the display shows:
+// auto& metadata = client.add_metadata({.album_artist = false, .album = false, .artwork_url = false});
 ```
 
 ### Artwork Role (Album Art)
@@ -187,13 +177,13 @@ SourceRoleConfig source_config;
 source_config.sample_rate = 48000;
 source_config.channels = 2;
 source_config.bit_depth = 16;
-source_config.codec = SendspinCodecFormat::PCM;  // or OPUS, in a build with SENDSPIN_ENABLE_OPUS
+source_config.codec = SendspinCodecFormat::PCM;  // or FLAC, or OPUS with SENDSPIN_ENABLE_OPUS
 auto& source = client.add_source(source_config);
 ```
 
-An invalid config (see [SourceRoleConfig](#sourceroleconfig)) leaves the role inert; a valid config whose buffers cannot be allocated fails `client.start()` instead. An `OPUS` role streams Opus only to a server whose `server/hello` lists it, and the same capture as PCM otherwise.
+An invalid config (see [SourceRoleConfig](#sourceroleconfig)) leaves the role inert; a valid config whose buffers cannot be allocated fails `client.start()` instead. A `FLAC` or `OPUS` role streams its codec only to a server whose `server/hello` lists it, and the same capture as PCM otherwise.
 
-Feed the capture to `write_audio()` from one capture thread, with the capture time of each buffer's first sample on the client's clock (`std::chrono::steady_clock` on host, `esp_timer_get_time()` on ESP-IDF), or 0 to have the write stamped as ending now:
+Feed the capture to `write_audio()` from one capture thread, with the capture time of each buffer's first sample on the client's clock (`SendspinClient::now_us()`), or 0 to have the write stamped as ending now:
 
 ```cpp
 source.write_audio(pcm_bytes, len, capture_time_us);
@@ -211,6 +201,19 @@ Detecting the signal is up to the application (a jack-detect pin, a link state, 
 
 `examples/source_client/` is a working reference: it captures the default PortAudio input device and feeds `write_audio()` from the capture callback with each buffer's capture time on the client's clock. With `-s` it also reports line sense from the input's level.
 
+### Application-Specific Roles
+
+An application can advertise roles of its own, outside the specification (README.md "Application-Specific Roles"), through `SendspinClientConfig::application_roles`. Each is listed in `client/hello` `supported_roles` after the library's roles, and its support object, if any, is sent as `"<role>_support"`:
+
+```cpp
+config.application_roles.push_back({"_acme_display@v1", std::string(R"({"port":8930})")});
+config.application_roles.push_back({"_acme_lights@v1", std::nullopt});  // no support object
+```
+
+A role name is a leading `_`, a name, `@` and a version, in visible ASCII other than `"` and `\`, and at most 64 bytes, a library limit the specification does not set; include a vendor prefix to avoid collisions. `support_json` is serialized JSON and must be exactly one object, nested at most 8 levels deep (the object itself is level 1) so the hello stays within the 10 levels messaging.md "client/hello" allows; `start()` parses it and sends the parser's own serialization, so lenient input such as an unquoted key goes out as standard JSON. A string that is not UTF-8, or holds a control character the serializer would write back unescaped (a raw one, or an escape such as `\u0001`), is refused. An escaped surrogate outside a valid pair is dropped or replaced by another character, and a number beyond `double` range goes out as `null`, so keep to plain values. The whole `client/hello`, support objects included, must also fit the 16384 bytes messaging.md "client/hello" allows; `start()` builds one to check, counting a MAC address the platform may detect only later. `client.start()` logs an error and returns false on a malformed name, a name listed twice, a support object that does not meet those rules, or a hello over that size. The library only announces these roles: the server may list one in `active_roles`, and what that means, and any messages it carries, is up to the application.
+
+The library does not report which application roles the server activates: it reads `active_roles` into the set of its own roles plus whether the list has any entry, so an application that needs to know learns it through its own channel. An activated application role still makes `active_roles` non-empty, so on a connection that is not playback-capable (messaging.md "server/activate", "Playback-capable connections") the client closes with `unauthorized`, or with `pairing_required` when enabling unpaired access would have admitted it, just as it does for one of its own roles.
+
 ## Step 3: Implement Listener Interfaces
 
 A role you add is configured and ready, but only the server decides which roles a session actually
@@ -225,25 +228,37 @@ show" and make it idempotent. Until the server adds the role back, anything it s
 that role is ignored rather than acted on, so a removed role stays quiet; when it is added back,
 the role resumes normally.
 
+The player, visualizer and source streams also need the server to declare the `playback`
+activity, which it declares while the group plays or it wants the source to stream, and may drop
+while keeping the roles active. Without it the player and visualizer start no stream and discard
+incoming audio and visualization data, and the source ignores a start. Player commands,
+`stream/end` and `stream/clear` still apply. An activation that drops
+`playback` ends their streams as a role removal does (`on_stream_end()`,
+`on_visualizer_stream_end()`, `on_streaming_stopped()`), firing nothing for a stream the server had
+already ended; the artwork, metadata, controller and color roles carry on.
+
 ### PlayerRoleListener (Required if Using Player Role)
 
-The `on_audio_write` method is one of only two pure virtual (required) methods in the library;
-the other is `SendspinNetworkProvider::is_network_ready()`.
+Override `on_audio_output()`. It becomes pure virtual in v0.11.0, beside
+`SendspinNetworkProvider::is_network_ready()`, the library's other required method.
 
 ```cpp
 struct MyPlayerListener : PlayerRoleListener {
-    // REQUIRED: Write decoded PCM audio (interleaved, little-endian) to your audio output.
+    // REQUIRED: Write decoded PCM audio to your audio output, in the format it comes with.
     // Called from a background thread. May block up to timeout_ms.
     // Must return the number of bytes actually written.
-    size_t on_audio_write(uint8_t* data, size_t length, uint32_t timeout_ms) override {
-        return my_audio_output.write(data, length, timeout_ms);
+    size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& format,
+                           uint32_t timeout_ms) override {
+        if (format != output_format) {
+            my_audio_output.configure(format.sample_rate, format.channels, format.bits_per_sample);
+            output_format = format;
+        }
+        return my_audio_output.write(pcm.data(), pcm.size(), timeout_ms);
     }
 
     // Optional: Called when a new audio stream starts.
-    // Use this to configure your audio output with the new stream parameters.
     void on_stream_start() override {
-        auto& params = player_ref.get_current_stream_params();
-        my_audio_output.configure(*params.sample_rate, *params.channels, *params.bit_depth);
+        my_audio_output.prepare();
     }
 
     // Optional: Called when the audio stream ends.
@@ -263,8 +278,14 @@ struct MyPlayerListener : PlayerRoleListener {
 
     // Optional: Called when the server changes the output delay.
     void on_output_delay_changed(uint16_t delay_ms) override { }
+
+    AudioFormat output_format;  // Sync task thread only
 };
 ```
+
+Each write carries the format of exactly its bytes: interleaved, little-endian, signed PCM of `format.channels` channels at `format.sample_rate`, `format.bits_per_sample / 8` bytes per sample (24-bit packed in 3 bytes). `bits_per_sample` is the container depth, 8, 16, 24 or 32: a stream of another depth, such as a 20-bit FLAC stream, is reported at the next multiple of 8, its samples in the top bits. A `stream/start` that changes the format of the running stream applies from the first audio received after it, so the writes of the audio buffered before it keep the old format. Play those out before reopening the output in the new format: every frame a write accepted counts as queued until it is reported played, so report a frame your output discards instead of playing as played when it discards it. Configure the output from the writes rather than from `on_stream_start()`, which the main loop can fire for such an update while the old audio is still being written. For display, `PlayerRole::stream_info()` reports on the main loop what the latest `stream/start` announced, its codec included, or `nullopt` while no stream is active.
+
+A write is always a whole number of frames (`channels * bits_per_sample / 8` bytes), and so must be what the callback returns: the sync task counts played frames from it, and the next write offers the rest of the same bytes.
 
 ### Audio Playback Feedback
 
@@ -276,7 +297,7 @@ player.notify_audio_played(frames_played, current_timestamp_us);
 ```
 
 - `frames_played`: Number of audio frames (not bytes) just played
-- `timestamp`: Client timestamp in microseconds when the audio will finish playing (e.g., from `std::chrono::steady_clock`)
+- `timestamp`: Client timestamp in microseconds when the audio will finish playing (e.g., from `SendspinClient::now_us()`)
 
 This method is thread-safe and is expected to be called from an audio callback thread.
 
@@ -284,7 +305,7 @@ This method is thread-safe and is expected to be called from an audio callback t
 
 ```cpp
 struct MyMetadataListener : MetadataRoleListener {
-    void on_metadata(const ServerMetadataStateObject& md) override {
+    void on_track_metadata(const TrackMetadata& md) override {
         // Overwrite display state on every call so server clears (nullopt) propagate.
         display_title(md.title.value_or(""));
         display_artist(md.artist.value_or(""));
@@ -298,23 +319,25 @@ struct MyMetadataListener : MetadataRoleListener {
 };
 ```
 
-The `ServerMetadataStateObject` contains these fields (all optional except `timestamp`):
+The `TrackMetadata` contains these fields (all optional except `timestamp`):
 
 | Field | Type | Description |
 |---|---|---|
 | `timestamp` | `int64_t` | Server clock µs at which this metadata becomes valid; delivery is held until the synced client clock reaches it |
-| `title` | `std::optional<std::string>` | Track title |
-| `artist` | `std::optional<std::string>` | Track artist |
-| `album_artist` | `std::optional<std::string>` | Album artist |
-| `album` | `std::optional<std::string>` | Album name |
-| `artwork_url` | `std::optional<std::string>` | Artwork URL |
+| `title` | `std::optional<std::string_view>` | Track title, at most 255 bytes |
+| `artist` | `std::optional<std::string_view>` | Track artist, at most 255 bytes |
+| `album_artist` | `std::optional<std::string_view>` | Album artist, at most 255 bytes |
+| `album` | `std::optional<std::string_view>` | Album name, at most 255 bytes |
+| `artwork_url` | `std::optional<std::string_view>` | Artwork URL, at most 2048 bytes |
 | `year` | `std::optional<uint16_t>` | Release year |
 | `track` | `std::optional<uint16_t>` | Track number |
 | `progress` | `std::optional<MetadataProgressObject>` | Playback progress (see below) |
 
 `MetadataProgressObject` contains `track_progress` (ms), `track_duration` (ms), and `playback_speed`.
 
-Every `on_metadata()` call carries the full state of the track being described, not a set of changes: a field the server left out of that update is `nullopt`, whatever an earlier update reported for it, and a state without `progress` means there is no position to show. Listeners that mirror metadata into display state should therefore overwrite every displayed value on each call (using e.g. `value_or("")`) rather than merging into what they already show.
+The text views are valid for the duration of the callback: copy a field the listener needs after it returns. The text fields are bounded in UTF-8 bytes as roles/metadata/v1.md "server/state metadata object" caps them. A server that sends a longer one has it cut to the cap at a UTF-8 character boundary, with one warning per connection. A text field turned off in `MetadataRoleConfig` is always `nullopt`.
+
+Every `on_track_metadata()` call carries the full state of the track being described, not a set of changes: a field the server left out of that update is `nullopt`, whatever an earlier update reported for it, and a state without `progress` means there is no position to show. Listeners that mirror metadata into display state should therefore overwrite every displayed value on each call (using e.g. `value_or("")`) rather than merging into what they already show.
 
 You can also poll track progress at any time:
 
@@ -419,7 +442,10 @@ struct MyVisualizerListener : VisualizerRoleListener {
         update_peak_display(frequency_hz, amplitude);
     }
 
-    void on_spectrum(int64_t client_timestamp, const std::vector<uint16_t>& bins) override {
+    // One bin per n_disp_bins of the stream the frame arrived in, valid for the callback;
+    // config is the spectrum configuration it was received under.
+    void on_spectrum_bins(int64_t client_timestamp, std::span<const uint16_t> bins,
+                          const VisualizerSpectrumConfig& config) override {
         update_spectrum_bars(bins);
     }
 
@@ -434,11 +460,23 @@ struct MyVisualizerListener : VisualizerRoleListener {
     }
 
     // Called from the main loop thread.
-    void on_visualizer_stream_start(const ServerVisualizerStreamObject& stream) override { }
-    void on_visualizer_stream_end() override { }
-    void on_visualizer_stream_clear() override { }
+    void on_visualizer_stream_started(const VisualizerStream& stream) override {
+        show_meters(stream.loudness, stream.spectrum);
+    }
+    void on_visualizer_stream_end() override { reset_display(); }
+    void on_visualizer_stream_clear() override { reset_display(); }
 };
 ```
+
+The data callbacks run on the visualizer's drain thread and the stream callbacks on the main loop, and the library orders the two:
+
+- `on_visualizer_stream_started()` reports a visualizer `stream/start`, one that starts a stream and one that updates the running stream alike, and every frame received after it is delivered after it. A start whose notice a later start overwrote before it fired is folded into that later one: it fires nothing, so the latest notice before a frame describes the configuration the frame arrived with or a newer one. A frame received before an update keeps the configuration it arrived with (roles/visualizer/v1.md "Server -> Client: stream/start visualizer object") and may still be delivered after the update's notice.
+- No data callback of a stream runs after its `on_visualizer_stream_end()`, whether a `stream/end` or a teardown (the role taken out of the active roles, the connection lost, `stop()`) ends it: the main loop holds the end until a data callback in progress has returned. Every new stream's `on_visualizer_stream_started()` follows the end of the one before it, so a display resets in `on_visualizer_stream_end()`.
+- `on_visualizer_stream_clear()` comes after every frame delivered from before the clear and before every frame received after it. A `stream/clear` with `from_timestamp` fires no callback: the frames from its cut on are discarded, but for one whose delivery is already under way, and the stream continues with the frames before it.
+
+A frame waits for its notice no longer than its lag bound: one still waiting 20 ms past its delivery time is dropped like any late frame, so a main loop that lags behind a stream's frames loses those that follow a stream event. The end and the clear wait for a data callback in progress, so a callback that blocks delays them. A stream event the library drops for want of room, logged as an error, never fires, and the frames waiting for it are delivered unordered against it.
+
+`VisualizerStream` reports the stream as admitted: the data types the client will receive (those it requested), whether beat frames mark downbeats (only with `beat`), and `rate_max`. The frames carry the rest. A spectrum frame carries the stream's `n_disp_bins`, which may be lower than requested and may change in an update: size a display from each `bins.size()`, which `config.n_disp_bins` repeats beside the requested `scale`, `f_min` and `f_max`, the only ones a stream may serve. `downbeat` is false unless the stream tracks downbeats.
 
 ### ColorRoleListener
 
@@ -485,8 +523,9 @@ struct MySourceListener : SourceRoleListener {
         capture.start();
     }
     void on_streaming_stopped() override {
-        // A server stop, the role's removal, the client becoming unavailable, the connection
-        // ending, or the client stopping; write_audio() refuses audio again
+        // A server stop, the role's removal, the server dropping playback, the client becoming
+        // unavailable, the connection ending, or the client stopping; write_audio() refuses
+        // audio again
         capture.stop();
     }
 };
@@ -527,14 +566,14 @@ pairing. On host platforms `examples/common/file_persistence_provider.h` provide
 `FilePersistenceProvider`, which persists to a single JSON file (one document mapping each
 key below to `base64url(bytes)`) -- use it directly or as a reference implementation.
 
-The interface is a plain byte-blob store: a load, a save, and a commit, independent of what is
+The interface is a plain byte-blob store: a read, a write, and a commit, independent of what is
 being stored:
 
 ```cpp
 class SendspinPersistenceProvider {
 public:
-    virtual std::optional<std::vector<uint8_t>> load_blob(const std::string& key);
-    virtual bool save_blob(const std::string& key, const uint8_t* data, size_t len);
+    virtual std::optional<size_t> read_blob(std::string_view key, std::span<uint8_t> out);
+    virtual bool write_blob(std::string_view key, std::span<const uint8_t> data);
     virtual bool commit();
 };
 ```
@@ -552,8 +591,8 @@ a Noise handshake or any other connection work -- but it does stop the main loop
 duration, so the call must be one bounded storage operation, and it must not call back into the
 client.
 Provisioning writes from inside `start()` rather than in response to a runtime event:
-`save_blob(persistence_keys::KEYPAIR, ...)` when no valid keypair is stored, and
-`save_blob(persistence_keys::PAIRING_PSK, ...)` when no Pairing PSK is stored and none is
+`write_blob(persistence_keys::KEYPAIR, ...)` when no valid keypair is stored, and
+`write_blob(persistence_keys::PAIRING_PSK, ...)` when no Pairing PSK is stored and none is
 configured.
 
 #### Keyspace
@@ -567,13 +606,13 @@ Every blob has a fixed size, published beside its key as a `*_SIZE` constant. Th
 always writes exactly that many bytes and treats a stored blob of any other length as absent, so
 a provider can store each key as a fixed-size value. `RECORD_ORDER` is the exception: it has no
 size constant, is written as exactly `max_pairing_records` bytes, after the clamp to 5..255
-described under Record capacity, and is read at any length. Integers are in the device's native
+described under Record capacity, and is read at any length up to 255 bytes, a longer one being ignored. Integers are in the device's native
 byte order: a blob is only ever read back by the device that wrote it.
 
 | Key | Size | Contents |
 |---|---|---|
 | `persistence_keys::KEYPAIR` | `KEYPAIR_SIZE` (32) | The static X25519 private key. |
-| `persistence_keys::record_slot_key(n)` | `RECORD_SLOT_SIZE` (64) | ONE `SendspinPairingRecord` as a codec blob (`encode_pairing_record()` / `decode_pairing_record()` in `sendspin/persistence_codec.h`), or 64 zero bytes when slot `n` is free. `n` runs from 0 to `max_pairing_records - 1`; the key is absent until that slot is first filled. |
+| `persistence_keys::RecordSlotKey(n)` | `RECORD_SLOT_SIZE` (64) | ONE `SendspinPairingRecord` as a codec blob (`encode_pairing_record()` / `decode_pairing_record()` in `sendspin/persistence_codec.h`), or 64 zero bytes when slot `n` is free. `n` runs from 0 to `max_pairing_records - 1`; the key is absent until that slot is first filled. |
 | `persistence_keys::RECORD_ORDER` | `max_pairing_records` (12 by default) | The occupied slot numbers, least recently used first, one byte each, then `0xFF` in every remaining position. Decides which record a pairing at capacity evicts. |
 | `persistence_keys::PAIRING_PSK` | `PAIRING_PSK_SIZE` (32) | The stored `SendspinPairingPsk` as a codec blob (`encode_pairing_psk()` / `decode_pairing_psk()`). Never written while `SendspinClientConfig::pairing_psk` is set, which outranks a stored one. |
 | `persistence_keys::LAST_PLAYED` | `LAST_PLAYED_SIZE` (32) | The X25519 public key of the last-playback server, the key its base64url `server_id` encodes. |
@@ -591,7 +630,7 @@ recency writes only the order.
 
 #### Durability contract
 
-- `save_blob()` returning `true` means the write was accepted: stored, or queued until the next
+- `write_blob()` returning `true` means the write was accepted: stored, or queued until the next
   `commit()`. That includes the zeroed write that frees a record slot. A `false` return is
   reported, not retried: the in-memory state
   stays authoritative for the current boot. What the rejection costs decides the level: a write
@@ -599,7 +638,7 @@ recency writes only the order.
   write the next boot rebuilds by itself (the recency order in `RECORD_ORDER`) reports at debug.
   For a record slot specifically: a rejected
   write of a just-paired record leaves the pairing working for this boot only
-  (`on_pairing_succeeded` still fires; the record is gone after a reboot), and a rejected write
+  (`on_paired` still fires; the record is gone after a reboot), and a rejected write
   of a removal means the store still holds the old record and will hand it back at the next boot,
   silently making the revoked PSK valid again (the revoked record is always dropped from RAM
   regardless of the return value). A supersede and an eviction both write the new record over the
@@ -608,9 +647,9 @@ recency writes only the order.
   already discarded it, which then falls back to unpaired (Sentinel) access.
 - `commit()` makes every accepted write durable. The library calls it once after a batch of
   accepted writes that holds pairing material (`KEYPAIR`, `PAIRING_PSK`, or a record slot) and,
-  for a pairing, does so before `on_pairing_succeeded` fires. Writes to `RECORD_ORDER`,
+  for a pairing, does so before `on_paired` fires. Writes to `RECORD_ORDER`,
   `LAST_PLAYED` and `OUTPUT_DELAY` never trigger it, so a provider that queues its writes may
-  batch those on its own schedule. A provider that writes through in `save_blob()` keeps the
+  batch those on its own schedule. A provider that writes through in `write_blob()` keeps the
   default, which returns `true`. A `false` return is logged like a rejected write and not
   retried.
 - The library never erases a key: every blob it owns is rewritten in place or left alone (a
@@ -645,13 +684,13 @@ survive reboots).
 
 ```cpp
 struct MyPersistenceProvider : SendspinPersistenceProvider {
-    std::optional<std::vector<uint8_t>> load_blob(const std::string& key) override {
-        std::vector<uint8_t> bytes;
-        if (nvs_read_bytes(key.c_str(), bytes)) return bytes;
+    std::optional<size_t> read_blob(std::string_view key, std::span<uint8_t> out) override {
+        size_t len = out.size();
+        if (nvs_read_bytes(std::string(key).c_str(), out.data(), &len)) return len;
         return std::nullopt;
     }
-    bool save_blob(const std::string& key, const uint8_t* data, size_t len) override {
-        return nvs_write_bytes(key.c_str(), data, len);
+    bool write_blob(std::string_view key, std::span<const uint8_t> data) override {
+        return nvs_write_bytes(std::string(key).c_str(), data.data(), data.size());
     }
 };
 ```
@@ -669,13 +708,18 @@ Receives client-level events. All callbacks fire on the main loop thread.
 
 ```cpp
 struct MyClientListener : SendspinClientListener {
-    // Called when group state changes (playback state, group name, etc.)
-    void on_group_update(const GroupUpdateObject& group) override {
-        if (group.playback_state) update_playback_indicator(*group.playback_state);
-        if (group.group_name) update_group_display(*group.group_name);
+    // Called when the server's group/update messages are applied, with only the fields changed
+    // by those since the last call (playback state, group id, group name); client.group_state()
+    // returns the merged state. The views are valid for the duration of the callback. An empty
+    // group_id means the group was cleared. A non-empty server group_id that is not 43 base64url
+    // characters arrives as base64url of its SHA-256, which still names one group; a future
+    // release closes the connection on such an id instead.
+    void on_group_state(const GroupState& changes) override {
+        if (changes.playback_state) update_playback_indicator(*changes.playback_state);
+        if (changes.group_name) update_group_display(*changes.group_name);
     }
 
-    // Called after a time sync burst completes.
+    // Called after a time sync burst completes, once the filter has a measurement.
     void on_time_sync_updated(float error) override {
         log_sync_quality(error);
     }
@@ -693,40 +737,33 @@ struct MyClientListener : SendspinClientListener {
 
     // Called when a server begins a pairing exchange, once per attempt and whatever
     // the method (Pairing PSK, dynamic pairing code, or static pairing code).
-    // server_id is the base64url public key of the server initiating pairing.
-    void on_pairing_started(const std::string& server_id) override {
-        printf("Pairing started with server %s\n", server_id.c_str());
+    // server_id is the base64url public key of the server initiating pairing. The pairing
+    // callbacks' text views are valid for the duration of the callback.
+    void on_pairing_attempt(std::string_view server_id) override {
+        printf("Pairing started with server %.*s\n", static_cast<int>(server_id.size()),
+               server_id.data());
     }
 
     // Called when pairing completes successfully and the long-term record is stored.
-    // Subsequent connections from this server will report ConnectionTrust::USER.
-    void on_pairing_succeeded(const std::string& server_id) override {
-        printf("Pairing succeeded with server %s\n", server_id.c_str());
+    // Subsequent connections from this server are paired sessions (is_paired()).
+    void on_paired(std::string_view server_id) override {
+        printf("Pairing succeeded with server %.*s\n", static_cast<int>(server_id.size()),
+               server_id.data());
     }
 
     // Called when a pairing exchange is aborted. Most server-sent abort reasons leave the
     // connection open so the server can retry or resume normal operation; CONCURRENT_ATTEMPT
     // and protocol errors (reported as UNKNOWN) close it.
-    void on_pairing_failed(const std::string& server_id, SendspinPairAbortReason reason) override {
-        printf("Pairing failed with server %s\n", server_id.c_str());
-    }
-
-    // Called after the Noise handshake completes, and again after each successful
-    // re-handshake (notably the post-pairing rekey).
-    // trust reflects the PSK category used:
-    //   ConnectionTrust::USER  -- long-term record: a paired server
-    //   ConnectionTrust::NONE  -- Sentinel or Pairing PSK (unpaired access)
-    void on_trust_changed(ConnectionTrust trust) override {
-        bool paired = (trust == ConnectionTrust::USER);
-        update_trust_indicator(paired);
+    void on_pairing_aborted(std::string_view server_id, SendspinPairAbortReason reason) override {
+        printf("Pairing failed with server %.*s\n", static_cast<int>(server_id.size()),
+               server_id.data());
     }
 
     // Dynamic pairing code: emit/withdraw the code the device derived. Only invoked when
     // SendspinClientConfig::pairing_code_out_channels and pairing_code_formats are both
     // non-empty. `format` says what `code` is: six decimal digits, or a pairing token to
     // render as a QR code.
-    void on_display_pairing_code(const std::string& code,
-                                 SendspinPairingCodeFormat format) override {
+    void on_pairing_code(std::string_view code, SendspinPairingCodeFormat format) override {
         show_pairing_code_on_display(code, format);
     }
     void on_clear_pairing_code() override {
@@ -737,7 +774,7 @@ struct MyClientListener : SendspinClientListener {
     // static pairing code attempt, and a dynamic one held back by the round limit). Confirm the
     // gesture by calling client.confirm_pairing_window() (thread-safe) once the operator
     // performs it; calling it with no attempt waiting opens a standing 5-minute pairing window
-    // that admits the next attempt without a further gesture.
+    // that admits the next static-code attempt without a further gesture.
     // client.cancel_pairing_window() closes an open window again.
     void on_open_pairing_window() override {
         prompt_pairing_button_press();
@@ -768,12 +805,14 @@ client.set_network_provider(&network_provider);         // Required
 client.set_persistence_provider(&persistence_provider); // Optional
 ```
 
+Set every listener and provider before `start()` and leave it in place while the client runs: the library calls them without checking whether they changed, so replacing or clearing one (`set_listener(nullptr)`) while the client runs is not supported, including from inside a callback.
+
 ## Step 6: Start and Run
 
 ```cpp
 // Start the role threads and the protocol task, and arm the WebSocket server (it listens before
 // start() returns when the network provider already reports ready, otherwise once loop() finds it
-// ready).
+// ready; with accept_inbound_connections off, no server starts).
 // Task priorities and PSRAM settings are taken from SendspinClientConfig.
 if (!client.start()) {
     // Handle failure
@@ -781,7 +820,9 @@ if (!client.start()) {
 }
 
 // Optionally initiate a client-side connection to a known server URL.
-// Without this, the client waits for incoming server connections.
+// Without this, the client waits for incoming server connections. With
+// accept_inbound_connections off, this is the only way a server reaches it. The URL is taken by
+// value: pass a temporary, or std::move() a string you no longer need, to avoid a copy.
 client.connect_to("ws://192.168.1.10:8928/sendspin");
 
 // Main loop: call loop() periodically to deliver callbacks. Connection work runs on the library's
@@ -805,17 +846,17 @@ Restarting is `start()` again; start, stop, and start again can be repeated inde
 
 - The transports' own close. The host server joins every accepted connection thread; a WebSocket peer completes its close handshake within about 300 ms, but a raw socket that connected and never completed the upgrade holds the join for the full 3 s handshake timeout. The ESP server waits for the httpd task to exit, which polls at 100 ms and first finishes any queued send, which can take up to httpd's send timeout for a peer that has stopped reading.
 - An open outbound `connect_to()` connection's transport stop, which is synchronous (`esp_websocket_client_stop()` / `ix::WebSocket::stop()`): on ESP up to the websocket task's one-second read poll, and usually at once after the goodbye, since the peer closes on it.
-- A listener callback already running on a role thread: the join cannot interrupt it. `on_audio_write()` is bounded by its `timeout_ms`; `on_image_decode()` has no bound.
+- A listener callback already running on a role thread: the join cannot interrupt it. `on_audio_output()` is bounded by its `timeout_ms`; `on_image_decode()` has no bound.
 
 `stop()` does not wait for an outbound `connect_to()` attempt whose WebSocket upgrade has not completed, whether it is still pending or was released earlier by `disconnect()` or a replacing `connect_to()`. Stopping one would last up to the transport's connect and handshake timeout: 30 s on host (`SendspinClientConnection::HANDSHAKE_TIMEOUT_SECS`, the nursery's establish window), and on ESP esp_websocket_client's `network_timeout_ms` (10 s, `SendspinClientConnection::NETWORK_TIMEOUT_MS`) for each of the connect's three steps (TCP connect, upgrade request, its response), plus the DNS lookup before them, which lwIP's resolver bounds at 7 s per configured DNS server (3 servers by default, so about 21 s). Such an attempt has no peer to goodbye, so `stop()` closes it without blocking and leaves it to end on its own, the same way a replacing `connect_to()` does. It is freed once its transport has finished: by `loop()` while the client stays stopped, once the attempt fails or opens (one that opens is stopped there, on ESP up to the websocket task's one-second read poll), or by the protocol task of the next `start()`, which also drops it once its connect bound has passed (on ESP still waiting out the rest of a stalled DNS lookup there, off the main loop). This keeps `stop()` safe to call from a shutdown hook on a watchdog-supervised task. The waits left are a reap the protocol task had already begun when `stop()` was called (an earlier attempt dropped at its connect bound), which finishes first, and, after a restart while five or more earlier attempts are all still connecting, the oldest of them, which `stop()` evicts to make room. Destroying the client is the exception: the destructor joins such an attempt's transport, up to the bounds above.
 
 A pairing attempt in flight is cut short the same way: `on_clear_pairing_code()` and `on_close_pairing_window()` fire from inside `stop()` for a prompt that was still showing, and every provider write still owed (a long-term record a `server/pair-finalize` had just committed, for example) is performed before `stop()` returns. The identity and record store survive the stop, so a restarted client keeps its `client_id`, its pairing token, and every record.
 
-Listener callbacks fire from inside `stop()`, after every role and the group state have been reset, so a callback that reads the client through its getters sees the stopped state. One that calls `start()` gets `false` and starts nothing; one that calls `stop()`, `connect_to()`, or `disconnect()` is ignored. `is_started()` reads `false` throughout and is safe to call from any thread. Call `stop()` only from the main loop thread: from a role-thread callback it would join the calling thread.
+Listener callbacks fire from inside `stop()`, after every role and the group state have been reset, so a callback that reads the client through its getters sees the stopped state; one that calls `connect_to()` or `disconnect()` is ignored. `is_started()` reads `false` throughout and is safe to call from any thread. Call `start()` and `stop()` only from the main loop thread, and never from a callback (see [Thread Safety Summary](#thread-safety-summary)).
 
 `on_request_high_performance()` and `on_release_high_performance()` fire from the main loop with no internal lock held, and their bodies should only toggle the platform networking mode rather than calling back into the client or a role. A time burst waits for the request to have been delivered before it sends its first time message, so a main loop that stalls delays the next clock measurement rather than measuring it in power-save mode; a release is never delayed that way.
 
-Destroying a running client performs the transport half of `stop()` (goodbye, close, join) and dispatches no role teardown or clear callback; the only listener call is `on_release_high_performance()`, once for each hold the main loop granted and has not released. A request the main loop never delivered is dropped unheard, so the listener never sees a release without its request. Role-thread callbacks (`on_audio_write()`, `on_image_decode()`, visualizer deliveries) can still run until the destructor joins their role, so listeners must outlive the client as described in Step 5. Call `stop()` first when the clear callbacks matter.
+Destroying a running client performs the transport half of `stop()` (goodbye, close, join) and dispatches no role teardown or clear callback; the only listener call is `on_release_high_performance()`, once for each hold the main loop granted and has not released. A request the main loop never delivered is dropped unheard, so the listener never sees a release without its request. Role-thread callbacks (`on_audio_output()`, `on_image_decode()`, visualizer deliveries) can still run until the destructor joins their role, so listeners must outlive the client as described in Step 5. Call `stop()` first when the clear callbacks matter.
 
 ## Encryption and Pairing
 
@@ -840,27 +881,27 @@ printf("client_id: %s\n", client.client_id().c_str());
 
 ### Pairing
 
-Pairing creates a long-term trust record for a specific server. After pairing, connections
-from that server resolve via the long-term PSK and report `ConnectionTrust::USER`.
+Pairing creates a long-term record for a specific server. After pairing, connections from that
+server resolve via the long-term PSK and are paired sessions (`is_paired()`).
 
 Pairing is server-initiated. The server includes `pairing` in the `activities` of its
 `server/activate` message; the library handles the exchange automatically. The application
 observes pairing via `SendspinClientListener` callbacks:
 
-1. `on_pairing_started(server_id)` -- the exchange has begun.
-2. `on_pairing_succeeded(server_id)` -- the record is stored; the server will
+1. `on_pairing_attempt(server_id)` -- the exchange has begun.
+2. `on_paired(server_id)` -- the record is stored; the server will
    re-handshake immediately on the new long-term PSK.
-3. `on_pairing_failed(server_id, reason)` -- the exchange failed. See
+3. `on_pairing_aborted(server_id, reason)` -- the exchange failed. See
    `SendspinPairAbortReason` below for the possible reasons.
 
    Whether the connection survives depends on the reason. Most reasons the server sends in a
    `pair/abort` leave it open, so the server can re-activate pairing or resume normal operation
-   on it. `CONCURRENT_ATTEMPT` closes it, as do protocol errors (a malformed pairing frame or a
-   bad CPace share), which are reported as `UNKNOWN` and close the transport without sending a
-   `client/goodbye`.
+   on it. `CONCURRENT_ATTEMPT` closes it, as do protocol errors during the attempt (a malformed
+   message, a pairing message out of sequence or a bad CPace share), which are reported as
+   `UNKNOWN` and close the transport without sending a `client/goodbye`.
 
    A persistence provider that rejects the durable write does not fail the pairing:
-   `on_pairing_succeeded` fires, the record is authoritative for the rest of this boot, and a
+   `on_paired` fires, the record is authoritative for the rest of this boot, and a
    warning says it will not survive a reboot. Surface that failure from the provider itself if
    the application needs to act on it. The record is dropped outright, with neither callback
    firing, only when the store is at capacity with nothing evictable, which the connection budget
@@ -870,8 +911,8 @@ observes pairing via `SendspinClientListener` callbacks:
    if the application needs to track that.
 
 A server can also end an attempt with a `server/activate` in place of the next pairing message
-(`pairing.md` "Entering and leaving pairing"). Neither `on_pairing_succeeded` nor
-`on_pairing_failed` fires then, but `on_clear_pairing_code` / `on_close_pairing_window` still
+(`pairing.md` "Entering and leaving pairing"). Neither `on_paired` nor
+`on_pairing_aborted` fires then, but `on_clear_pairing_code` / `on_close_pairing_window` still
 withdraw any prompt the attempt showed; a pairing window the operator opened stays open.
 
 #### Pairing PSK
@@ -887,7 +928,10 @@ To pair, the server must learn that PSK out of band. Surface it as a **pairing t
 paste (or scan) into the server:
 
 ```cpp
-auto token = client.pairing_token();  // e.g. "SP:0AAAQ..." (107 chars), nullopt before start()
+// std::array<char, SendspinClient::PAIRING_TOKEN_LENGTH>, e.g. "SP:0AAAQ..." with no
+// terminating NUL; nullopt before start()
+auto token = client.client_pairing_token();
+if (token) printf("%.*s\n", static_cast<int>(token->size()), token->data());
 ```
 
 The token is stable for the lifetime of the PSK, so it can be printed at startup, shown in a UI,
@@ -908,11 +952,11 @@ the library derives its `psk_id`. An all-zero key or the published Sentinel PSK 
 ship a key every peer knows. `SendspinPsk` wipes its bytes when destroyed, and so does every copy
 the client makes; a source buffer such as `factory_psk` above is the application's to wipe.
 
-`client.format_pairing_token(factory_psk)` builds the token for any 32-byte PSK rather than the
+`client.pairing_token_for(factory_psk)` builds the token for any 32-byte PSK rather than the
 one in use, which is what a provisioning tool needs to print the token for a key it provisions.
 It returns `nullopt` before `start()`, since the token also carries the client's identity.
 
-After pairing completes, `on_pairing_succeeded` fires and the long-term record is stored
+After pairing completes, `on_paired` fires and the long-term record is stored
 by the library in the first free record slot. Subsequent boots load that same slot; no further
 provisioning is needed.
 
@@ -920,7 +964,7 @@ provisioning is needed.
 
 The library also supports the two pairing-code methods, gated by
 `SendspinClientConfig::pairing_code_out_channels` / `pairing_code_formats` /
-`static_pairing_code`, and driven by the `SendspinClientListener::on_display_pairing_code` /
+`static_pairing_code`, and driven by the `SendspinClientListener::on_pairing_code` /
 `on_clear_pairing_code` / `on_open_pairing_window` / `on_close_pairing_window` callbacks
 documented in Step 3 above. A method is advertised only when the platform can carry it: a client
 that names no out-channel and no format never offers `dynamic_pairing_code`, and the server is
@@ -931,7 +975,7 @@ code, so a device that means to offer `static_pairing_code` leaves `pairing_code
 empty.
 
 A **dynamic pairing code** is derived per attempt from the Noise handshake hash and both sides'
-nonces, and emitted through `on_display_pairing_code` as either six decimal digits or a pairing
+nonces, and emitted through `on_pairing_code` as either six decimal digits or a pairing
 token to render as a QR code, whichever format the server selected from those advertised. If the
 operator types a code the device did not emit, the client asks for another round
 (`client/pair-retry`) and keeps the same code on screen. After 20 rounds without a successful
@@ -950,10 +994,14 @@ gesture performed before the activation arrives leaves the window standing open,
 within its lifetime proceeds without a prompt.
 
 The gesture is also the deliberate operator action `pairing.md` "Rounds" requires to clear a
-standing dynamic round limit. A device that offers either pairing-code method should therefore
-implement the gesture: prompt on `on_open_pairing_window` and call `confirm_pairing_window()` once
-the operator performs it. Without that a gated attempt waits at `client/pair-pending` until the
-server's own timeout cancels it.
+standing dynamic round limit, unless an attempt is already under way. An attempt withheld at
+`client/pair-pending` for the gesture is not under way yet, though `on_pairing_attempt` has
+fired for it. A gesture made while an attempt is under way leaves the limit standing, and the
+next attempt it holds back prompts again even if that gesture's window is still open. A device
+that offers either pairing-code method should therefore implement the gesture: prompt on
+`on_open_pairing_window` and call `confirm_pairing_window()` once the operator performs it.
+Without that a gated attempt waits at `client/pair-pending` until the server's own timeout cancels
+it.
 
 #### The locations hint
 
@@ -968,23 +1016,22 @@ The secrets themselves are `pairing_psk` (or the generated Pairing PSK) and
 `static_pairing_code` in the same config, so an application that sets one sets its hint beside
 it.
 
-### Trust Levels
+### Paired Sessions
 
-`ConnectionTrust` reflects which PSK resolved during the Noise handshake:
+`is_paired()` reports whether the active connection is a paired session, which the PSK that
+resolved during the Noise handshake decides:
 
-| Value | PSK used | Meaning |
-|-------|---------|---------|
-| `ConnectionTrust::USER` | Long-term record | Server holds a record minted for it during pairing |
-| `ConnectionTrust::NONE` | Sentinel or Pairing PSK | Unpaired access |
+| PSK used | `is_paired()` | Meaning |
+|---------|---------------|---------|
+| Long-term record | `true` | Server holds a record minted for it during pairing |
+| Sentinel or Pairing PSK | `false` | Unpaired access |
 
-`on_trust_changed` fires after `server/activate` is processed and the connection is promoted
-to current, and again after each successful in-band re-handshake on that same connection.
-Pairing an already-connected server therefore delivers the callback twice: once with
-`ConnectionTrust::NONE` at admission, then again with `ConnectionTrust::USER` once the
-post-pairing rekey completes. Connections that are rejected (e.g., an unpaired server
-declaring playback or active roles while unpaired access is disabled) do not fire this
-callback. The last reported trust describes the connection only while `is_connected()` is
-true: a disconnect fires no `on_trust_changed`.
+Like `is_connected()`, it can be called from any thread and reflects the protocol task's last
+tick, and it reads `false` while no connection is admitted. An in-band re-handshake can change
+it on the same connection: pairing an already-connected server turns it `true` once the
+post-pairing rekey completes. Read it before `is_connected()`: between a re-handshake and the
+`server/activate` that follows it, it already describes the new session while `is_connected()`
+reads `false`, and a `true` `is_connected()` read after it means that session is activated.
 
 ### Unpaired Access
 
@@ -1023,8 +1070,8 @@ A call on a running client applies the new value to the live connections as `pai
   would cost that pairing attempt. If it activates idle instead, it keeps the `client/hello` it
   already read until it reconnects.
 
-Connections admitted with the Sentinel PSK report `ConnectionTrust::NONE`. Disabling
-unpaired access after the device is paired is the typical production configuration.
+Connections admitted with the Sentinel PSK are unpaired sessions (`is_paired()` reads `false`).
+Disabling unpaired access after the device is paired is the typical production configuration.
 
 ## Sending Commands
 
@@ -1150,15 +1197,21 @@ The client and roles expose query methods for polling state in your main loop or
 
 ```cpp
 // Client state
+bool paired = client.is_paired();              // Active connection is a paired session (read first)
 bool connected = client.is_connected();       // Active connection with completed handshake
 bool synced = client.is_time_synced();         // Time filter has received at least one measurement
-const GroupUpdateObject& group = client.get_group_state();   // Group id, name, playback state (all optional)
+GroupState group = client.group_state();       // Group id, name, playback state (all optional);
+                                               // its views hold until control returns to loop(), or stop()
+auto server = client.server_information();     // Active server's id and name as of the last loop(),
+                                               // nullopt with none; views held like group_state()'s;
+                                               // can trail is_connected() by one loop(), so read it
+                                               // each loop rather than on its rising edge
 
 // Player state
 uint8_t vol = player.get_volume();
 bool muted = player.get_muted();
 uint16_t delay = player.get_output_delay_ms();
-auto& stream = player.get_current_stream_params();
+auto stream = player.stream_info();             // Main loop only; nullopt while no stream is active
 
 // Controller state
 auto& ctrl = controller.get_controller_state();  // volume, muted, repeat, shuffle, supported_commands, seek_max_ms
@@ -1171,6 +1224,38 @@ uint32_t duration = metadata.get_track_duration_ms();
 int64_t client_ts = client.get_client_time(server_timestamp);
 ```
 
+## Deprecated API
+
+The view forms hand the metadata, group, pairing and server text over as `std::string_view` into storage the library keeps, and the pairing token as a `std::array`; the deprecated forms copy it into `std::string`. The visualizer's spectrum bins come as a `std::span` rather than a `std::vector`, and its stream start as a `VisualizerStream` rather than the stream object. The player's PCM comes as a `std::span` beside the `AudioFormat` of exactly those bytes, rather than with the format of the latest `stream/start` the main loop reported. The persistence provider takes its key as a `std::string_view` and its bytes as a `std::span`, reading into a buffer the library sizes for the key. The deprecated forms are deprecated in v0.10.0 and removed in v0.11.0. Using a deprecated type or calling a deprecated getter draws a `-Wdeprecated-declarations` warning, but overriding a deprecated callback does not: the metadata and group callbacks and `on_visualizer_stream_start()` warn only because their parameter types are deprecated, while the four pairing callbacks (`on_pairing_started()`, `on_pairing_succeeded()`, `on_pairing_failed()`, `on_display_pairing_code()`), `on_spectrum()`, `on_audio_write()`, `load_blob()` and `save_blob()` take none, so search for those names. Mark every override `override`, so that a callback removed in v0.11.0 fails to compile rather than silently going uncalled.
+
+| Deprecated | Replacement |
+|---|---|
+| `ServerMetadataStateObject` | `TrackMetadata` |
+| `MetadataRoleListener::on_metadata()` | `MetadataRoleListener::on_track_metadata()` |
+| `GroupUpdateObject` | `GroupState` |
+| `SendspinClientListener::on_group_update()` | `SendspinClientListener::on_group_state()` |
+| `SendspinClient::get_group_state()` | `SendspinClient::group_state()`, which returns by value |
+| `SendspinClientListener::on_pairing_started()` | `SendspinClientListener::on_pairing_attempt()` |
+| `SendspinClientListener::on_pairing_succeeded()` | `SendspinClientListener::on_paired()` |
+| `SendspinClientListener::on_pairing_failed()` | `SendspinClientListener::on_pairing_aborted()` |
+| `SendspinClientListener::on_display_pairing_code()` | `SendspinClientListener::on_pairing_code()` |
+| `SendspinClient::pairing_token()` | `SendspinClient::client_pairing_token()`, a `std::array<char, PAIRING_TOKEN_LENGTH>` |
+| `SendspinClient::format_pairing_token()` | `SendspinClient::pairing_token_for()`, likewise |
+| `ServerInformationObject` | `ServerInformation` |
+| `SendspinClient::get_server_information()` | `SendspinClient::server_information()`, main loop only |
+| `VisualizerRoleListener::on_spectrum()` | `VisualizerRoleListener::on_spectrum_bins()`, the bins as a `std::span<const uint16_t>` beside the frame's spectrum configuration |
+| `VisualizerRoleListener::on_visualizer_stream_start()` | `VisualizerRoleListener::on_visualizer_stream_started()`, ordered against the data callbacks (see [VisualizerRoleListener](#visualizerrolelistener)) |
+| `ServerVisualizerStreamObject` | `VisualizerStream`, with each spectrum frame's configuration handed to `on_spectrum_bins()` |
+| `PlayerRoleListener::on_audio_write()` | `PlayerRoleListener::on_audio_output()`, the PCM as a `std::span<const uint8_t>` beside its `AudioFormat` (see [PlayerRoleListener](#playerrolelistener-required-if-using-player-role)) |
+| `PlayerRole::get_current_stream_params()` | `PlayerRole::stream_info()`, main loop only, for what the stream announced (codec included); the `AudioFormat` each `on_audio_output()` write carries for the PCM itself |
+| `ServerPlayerStreamObject` | `PlayerStreamInfo` |
+| `SendspinPersistenceProvider::load_blob()` | `SendspinPersistenceProvider::read_blob()` |
+| `SendspinPersistenceProvider::save_blob()` | `SendspinPersistenceProvider::write_blob()` |
+| `persistence_keys::record_slot_key()` | `persistence_keys::RecordSlotKey(slot).view()` |
+| `SendspinClientConfig::time_burst_response_timeout_ms`, `SendspinClientConfig::DEFAULT_BURST_TIMEOUT_MS` | None: delete the assignment; each message's wait follows from `time_burst_interval_ms` |
+
+The text fields and arguments keep their meaning; only the text type changes. A view handed to a callback is valid for the duration of the callback, and the views `group_state()` and `server_information()` return until control next returns to `loop()` (from inside a callback: until the callback returns) or until `stop()`: copy what is needed beyond that. A view, like a pairing token's array, is not guaranteed to be NUL-terminated: print it with `%.*s` (its size, then its data) or copy it into a `std::string` before passing it to an API that expects a C string. `server_information()` reads a copy `loop()` refreshes as the server changes, so it is main loop only and can read the previous server, or `nullopt`, for one `loop()` after `is_connected()` turns true: read it on each `loop()` rather than only when `is_connected()` rises; `get_server_information()` reads from any thread, and code off the main loop has no replacement and keeps calling it until the removal. Until the removal the library calls the new callback and then the deprecated one with the same content, so a listener overrides one of the two; one that overrides both gets both, the new one first. The deprecated `on_visualizer_stream_start()` follows each `on_visualizer_stream_started()`, before the frames received after it. The player's write and the persistence provider are the exception, since their return values carry the result: the library calls only `on_audio_output()`, `read_blob()` and `write_blob()`, whose defaults forward to `on_audio_write()`, `load_blob()` and `save_blob()`, so an implementation that overrides both forms gets only the new one. A player listener that overrides neither plays nothing: the deprecated default takes no bytes, and the sync task treats that as an output with no room, retrying the write after a short back-off rather than spinning.
+
 ## Thread Safety Summary
 
 The library runs its connection work on its own protocol task (`SsProto`): every handshake,
@@ -1181,12 +1266,14 @@ Most listener callbacks fire on the main loop thread (the thread calling `client
 
 | Callback | Thread |
 |---|---|
-| `PlayerRoleListener::on_audio_write()` | Sync task background thread |
+| `PlayerRoleListener::on_audio_output()` (and the deprecated `on_audio_write()` its default calls) | Sync task background thread |
 | `ArtworkRoleListener::on_image_decode()` | Dedicated artwork decode thread |
 | `ArtworkRoleListener::on_image_display()` | Main loop thread |
-| `VisualizerRoleListener` data callbacks (`on_loudness()`, `on_beat()`, `on_f_peak()`, `on_spectrum()`, `on_peak()`) | Dedicated visualizer drain thread |
+| `VisualizerRoleListener` data callbacks (`on_loudness()`, `on_beat()`, `on_f_peak()`, `on_spectrum_bins()` and the deprecated `on_spectrum()`, `on_peak()`) | Dedicated visualizer drain thread, ordered against the stream callbacks on the main loop (see [VisualizerRoleListener](#visualizerrolelistener)) |
 | `SendspinClientConfig::message_trace` (built with `SENDSPIN_ENABLE_MESSAGE_TRACE`) | Protocol task |
 | All other listener methods | Main loop thread |
+
+Never call `loop()`, `start()` or `stop()` from a listener, role or provider callback. A callback on the main loop already runs inside one of the client's own calls (`loop()`, `start()`, `stop()` or its destructor), none of which supports being re-entered; a callback the table lists on another thread is off the main loop, where these calls never run. To stop or restart the client in response to a callback, record the request in the callback and act on it from the main loop between two `loop()` calls.
 
 `PlayerRole::notify_audio_played()` is thread-safe and is designed to be called from an audio output callback thread.
 
@@ -1204,7 +1291,7 @@ non-blocking.
 Callable from any thread: `connect_to()`, `disconnect()`, `leave()`,
 `confirm_pairing_window()`, `cancel_pairing_window()`, `set_unpaired_access_enabled()` and the
 getters `is_started()`, `is_connected()`, `is_time_synced()`, `get_client_time()`,
-`get_server_information()` and `is_unpaired_access_enabled()`. The
+`get_server_information()` (deprecated), `is_paired()` and `is_unpaired_access_enabled()`. The
 requests take effect on the protocol task's next tick; the getters read what that task last
 published. Controller commands are queued, so a burst of them can fill the
 queue (see [Sending Commands](#sending-commands)); `connect_to()`, `disconnect()`, `leave()`,
@@ -1237,13 +1324,15 @@ A minimal integration that receives and discards audio:
 #include "sendspin/player_role.h"
 
 #include <chrono>
+#include <span>
 #include <thread>
 
 using namespace sendspin;
 
 struct MinimalPlayer : PlayerRoleListener {
-    size_t on_audio_write(uint8_t* data, size_t length, uint32_t timeout_ms) override {
-        return length;  // Discard audio
+    size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& format,
+                           uint32_t timeout_ms) override {
+        return pcm.size();  // Discard audio
     }
 };
 
@@ -1307,9 +1396,9 @@ Available options (all `ON` by default):
 | `SENDSPIN_ENABLE_ARTWORK` | Artwork role |
 | `SENDSPIN_ENABLE_VISUALIZER` | Visualizer role |
 | `SENDSPIN_ENABLE_COLOR` | Color role |
-| `SENDSPIN_ENABLE_SOURCE` | Source role (audio capture streamed to the server), source task |
+| `SENDSPIN_ENABLE_SOURCE` | Source role (audio capture streamed to the server), audio encoders (micro-flac, and micro-opus with `SENDSPIN_ENABLE_OPUS`), source task |
 
-When `SENDSPIN_ENABLE_PLAYER` is `OFF`, micro-flac is not fetched, and micro-opus is fetched only for the source role. `SENDSPIN_ENABLE_OPUS=OFF` drops micro-opus alone, for products that cannot ship Opus (see the patent note in the player and source role specs); the player then refuses `OPUS` entries in `audio_formats`, and the source refuses an `OPUS` codec in its config.
+When `SENDSPIN_ENABLE_PLAYER` is `OFF`, micro-flac and micro-opus are fetched only for the source role, whose FLAC and Opus encoders they provide. `SENDSPIN_ENABLE_OPUS=OFF` drops micro-opus alone, for products that cannot ship Opus (see the patent note in the player and source role specs); the player then refuses `OPUS` entries in `audio_formats`, and the source refuses an `OPUS` codec in its config.
 
 ### Message trace (host only)
 
@@ -1336,7 +1425,7 @@ CONFIG_SENDSPIN_ENABLE_COLOR=y
 CONFIG_SENDSPIN_ENABLE_SOURCE=y
 ```
 
-The component also selects esp_websocket_client's `ESP_WS_CLIENT_SEPARATE_TX_LOCK`, so sends on an outbound connection (`connect_to()`) take their own lock rather than the one the client task holds while the receive handler waits for inbound ring space. With the source role and Opus enabled, micro-opus must stay in its thread-safe pseudostack allocation mode (the default); the build fails otherwise.
+The component also selects esp_websocket_client's `ESP_WS_CLIENT_SEPARATE_TX_LOCK`, so sends on an outbound connection (`connect_to()`) take their own lock rather than the one the client task holds while the receive handler waits for inbound ring space. With the source role and Opus enabled, micro-opus must stay in its thread-safe pseudostack allocation mode (the default); the build fails otherwise. The source's FLAC encoder never turns on micro-flac's LPC or Rice partitioning, so a build that needs neither elsewhere can turn off `MICRO_FLAC_ENCODER_ENABLE_LPC` (about 19 KB of flash) and `MICRO_FLAC_ENCODER_ENABLE_RICE_PARTITIONS` in Kconfig.
 
 ### Effect on the API
 
@@ -1355,15 +1444,14 @@ X25519 keypair and read back via `client.client_id()` after `start()`.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `name` | `std::string` | (none) | Friendly display name shown in the Sendspin UI |
-| `product_name` | `std::optional<std::string>` | unset | Device product name; sent in `client/hello` only when set |
-| `manufacturer` | `std::optional<std::string>` | unset | Manufacturer name (e.g., `"ESPHome"`); sent in `client/hello` only when set |
-| `software_version` | `std::optional<std::string>` | unset | Software version string; sent in `client/hello` only when set |
+| `name` | `std::string` | (none) | Friendly display name shown in the Sendspin UI. messaging.md "client/hello" allows at most 64 bytes of UTF-8, so `start()` cuts a longer one at a character boundary with a warning; keep it within 64 bytes so the mDNS TXT `name` you publish matches it. |
+| `product_name` | `std::optional<std::string>` | unset | Device product name; sent in `client/hello` only when set, cut to 64 bytes like `name` |
+| `manufacturer` | `std::optional<std::string>` | unset | Manufacturer name (e.g., `"ESPHome"`); sent in `client/hello` only when set, cut to 64 bytes like `name` |
+| `software_version` | `std::optional<std::string>` | unset | Software version string; sent in `client/hello` only when set, cut to 64 bytes like `name` |
 | `mac_address` | `std::optional<std::string>` | auto-detected | MAC address of the network interface, lowercase colon-separated (e.g., `"aa:bb:cc:dd:ee:ff"`), sent in `client/hello`. Left unset, the library auto-detects it. ESP-IDF uses the default network interface (Wi-Fi or Ethernet). Host uses a best-effort from the active routable interface. Set explicitly to override (recommended on multi-homed hosts). |
 | `pairing_code_out_channels` | `std::vector<SendspinPairingCodeChannel>` | `{}` | Where the device can emit a dynamic pairing code: `DISPLAY`, `SPEAKER`. Advertised as the descriptor's `out_channels`. Empty (or an empty `pairing_code_formats`) means the device cannot emit one, so `dynamic_pairing_code` is not advertised. |
 | `pairing_code_formats` | `std::vector<SendspinPairingCodeFormat>` | `{}` | How the device can render a dynamic pairing code: `DIGITS` (six decimal digits), `QR_CODE` (a pairing token to render). Advertised as the descriptor's `formats`; the server picks one from this list. |
-| `pairing_window_supported` | `bool` | `false` | Deprecated and ignored; removal is planned for v0.10.0. The pairing-window callbacks always fire for a gesture-gated attempt. |
-| `max_pairing_records` | `size_t` | `12` | Maximum number of long-term pairing records `RecordStore` retains. See [Record capacity](#record-capacity). |
+| `max_pairing_records` | `size_t` | `12` | Maximum number of long-term pairing records `RecordStore` retains, each costing about 123 B of internal RAM reserved at `start()`. See [Record capacity](#record-capacity). |
 | `httpd_psram_stack` | `bool` | `false` | Allocate HTTP server task stack in PSRAM (ESP-IDF only) |
 | `httpd_priority` | `unsigned` | `5` | FreeRTOS priority for the HTTP server task (ESP-IDF only) |
 | `httpd_stack_size` | `size_t` | `4608` | HTTP server task stack size in bytes (ESP-IDF only). The task runs esp_http_server, receives frames into the inbound ring and runs queued sends. Like every task stack default here, it is derived in `tools/stack_usage/README.md`. Values below the default are clamped up to it with a warning. Raising it is allowed. |
@@ -1373,19 +1461,21 @@ X25519 keypair and read back via `client.client_id()` after `start()`.
 | `protocol_task_priority` | `unsigned` | `5` | FreeRTOS priority for the protocol task (ESP-IDF only). Defaults to the httpd task's priority, below the player's sync task. |
 | `protocol_task_stack_size` | `size_t` | `7168` | Protocol task stack size in bytes (ESP-IDF only). Every Noise handshake (including the in-band re-handshake after pairing, with its X25519 crypto), the pairing exchange (CPace and SHA-512), the JSON parse, the role handlers and every send run on this task. Derived as for `httpd_stack_size`. Values below the default are clamped up to it with a warning. |
 | `server_port` | `uint16_t` | `8928` | WebSocket server port |
-| `server_max_connections` | `uint8_t` | `4` | Maximum simultaneous WebSocket connections (one established, two unproven, and one spare so a surplus peer can be rejected with a goodbye) |
+| `accept_inbound_connections` | `bool` | `true` | Whether to run the WebSocket server that servers connect to. `false` leaves `connect_to()` as the only way a server reaches the client, for a client that dials one configured server and must not be reachable by any other; `server_port` is then unused. |
+| `server_max_connections` | `uint8_t` | `4` | Maximum simultaneous WebSocket connections (one established, two unproven, and one spare so a surplus peer can be rejected with a goodbye); at most 7 on ESP, where a larger value is clamped |
 | `httpd_ctrl_port` | `uint16_t` | `0` | ESP-IDF httpd control port; `0` uses `ESP_HTTPD_DEF_CTRL_PORT + 1` to avoid conflict with the web_server component |
-| `time_burst_size` | `uint8_t` | `8` | Number of messages per time sync burst |
-| `time_burst_interval_ms` | `int64_t` | `10000` | Milliseconds between time sync bursts |
-| `time_burst_response_timeout_ms` | `int64_t` | `10000` | Milliseconds before a burst message times out |
-| `liveness_timeout_ms` | `std::optional<int64_t>` | unset (`60000` with default burst settings) | Milliseconds of inbound silence before the established connection is dropped as dead, with a `restart` goodbye so a server that was only slow reconnects. Unset derives it from the time burst settings, tolerating two consecutive unanswered time messages. An explicit value below `time_burst_interval_ms + time_burst_response_timeout_ms` drops healthy connections. Set or derived, it is capped at `SendspinClientConfig::MAX_LIVENESS_TIMEOUT_MS` (30 minutes). `0` disables the check. |
+| `time_burst_size` | `uint8_t` | `8` | Number of messages per time sync burst. Below `SendspinClientConfig::MIN_BURST_SIZE` (8) makes `start()` fail. |
+| `time_burst_interval_ms` | `int64_t` | `9000` | Milliseconds from the start of one time sync burst to the start of the next. Each message waits for its reply at most `time_burst_interval_ms / (time_burst_size + 1)` (1000 by default), less once late ticks have eaten into the time left before the next burst, before the next is sent, so a burst that gets no reply still sends every message and ends before the next starts; a burst still running then ends there. At most `time_burst_size` or above `SendspinClientConfig::MAX_BURST_INTERVAL_MS` (9000) makes `start()` fail: a burst's first message waits for the main loop's high-performance grant, so a burst starts up to one `loop()` period late, and the cap leaves that a second under messaging.md "Clock Synchronization"'s 10-second spacing (`MAX_BURST_SPACING_MS`). |
+| `time_burst_response_timeout_ms` | `int64_t` | `0` | Deprecated and ignored; see `time_burst_interval_ms`. Removed in v0.11.0. |
+| `liveness_timeout_ms` | `std::optional<int64_t>` | unset (`30000`) | Milliseconds of inbound silence before the established connection is dropped as dead, with a `restart` goodbye so a server that was only slow reconnects. Unset is three times `MAX_BURST_SPACING_MS`, tolerating two consecutive time bursts with no reply at any interval `start()` accepts. An explicit value below `time_burst_interval_ms` drops healthy connections. Set or derived, it is capped at `SendspinClientConfig::MAX_LIVENESS_TIMEOUT_MS` (30 minutes). `0` disables the check. |
 | `inbound_ring_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement for the shared inbound ring every admitted connection receives into (sized from the player's `audio_buffer_capacity`, the visualizer's `buffer_capacity`, one image per artwork channel in flight plus the artwork images that arrive behind a held audio chunk, and a baseline every configuration pays, which is also its floor, of two of the longest messages the enabled roles need in one piece: 131,152 bytes with the artwork role or a player whose advertised buffer reaches a Noise frame, 32,880 with neither and no larger visualizer message, two of the player's longest chunks in between; audio is decoded straight out of it) and each connection's fallback buffer, which holds a pre-admission message or a message longer than the ring takes. The sizing budgets the control messages and time replies that arrive while the oldest held audio chunk or visualizer frame, or an artwork part waiting for the decode thread to copy it, is out; an exhausted ring closes the connection ([The Inbound Ring](internals.md#the-inbound-ring)). `PREFER_EXTERNAL` tries SPIRAM first and falls back to internal RAM; `PREFER_INTERNAL` does the reverse. Use `PREFER_INTERNAL` on devices with slow PSRAM (e.g., plain ESP32) to avoid stuttering. ESP-IDF only; ignored on host. |
-| `noise_buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement for the Noise transport's fragment reassembly buffer and the ~64 KB fragmentation frame buffer. The reassembly buffer grows with the largest fragmented message received (e.g. album artwork) and retains its capacity for the life of the connection, so keeping it in SPIRAM protects internal RAM. Independent of `inbound_ring_location` (which covers the inbound ring). ESP-IDF only; ignored on host. |
+| `noise_buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement for the Noise transport's fragment reassembly buffer and the outbound send buffer every JSON message is serialized into. The reassembly buffer grows with the largest fragmented message received (a player audio chunk) and retains its capacity for the life of the connection, so keeping it in SPIRAM protects internal RAM. Independent of `inbound_ring_location` (which covers the inbound ring). ESP-IDF only; ignored on host. |
 | `pairing_psk` | `std::optional<SendspinPsk>` | unset | A factory-provisioned Pairing PSK (32 bytes). Outranks a stored one and is never persisted; an all-zero key or the Sentinel PSK makes `start()` fail. Unset loads the stored one or generates and persists one on first boot. See [Pairing PSK](#pairing-psk). |
 | `static_pairing_code` | `std::optional<std::string>` | unset | The device's static pairing code, exactly 8 decimal digits. The `static_pairing_code` method is advertised only when this is set and `dynamic_pairing_code` is not advertised. An invalid value makes `start()` fail. |
 | `pairing_psk_locations` | `std::vector<std::string>` | `{}` | Where the operator can find the pairing token the device shipped with: any of `"device"`, `"leaflet"`, `"operator"`. Advertised as the informational `locations` hint on the `pairing_psk` descriptor in `client/hello`; empty omits the hint, see [The locations hint](#the-locations-hint). |
 | `static_pairing_code_locations` | `std::vector<std::string>` | `{}` | Where the operator can find the static pairing code the device shipped with, same values as above. Advertised on the `static_pairing_code` descriptor in `client/hello`; empty omits the hint. |
-| `json_arena_size` | `size_t` | `2048` | Size in bytes of a fixed internal-RAM scratch buffer that backs every JSON document the protocol task works with: the parse of each incoming protocol message and every message it builds, instead of PSRAM. Costs this many bytes of internal RAM permanently but removes PSRAM traffic from the protocol task on every message. The arena holds one document at a time: a parsed message is released before the reply it triggers (the `client/state` after a `server/activate`, a pairing reply, a re-handshake's second message) is built. The default covers one steady-state protocol message, including the FLAC stream-start header; a document larger than the budget on its own, such as a large track-metadata message, falls back to PSRAM (those arrive only once per song). That holds on a 32-bit target, where ArduinoJson allocates each variant pool as one 1,024-byte block. Every freed block is wiped, so a document that held key material leaves none behind. Set to `0` to send every document to PSRAM. On host there is no PSRAM distinction, so the arena is just a fixed scratch buffer, and since a variant pool alone is 4 KB there, the default fits no document's pool on host. |
+| `application_roles` | `std::vector<SendspinApplicationRole>` | `{}` | Application-specific roles listed in `client/hello` `supported_roles` after the library's own, each with an optional support object sent as `"<role>_support"`. A malformed name, a repeated name, a support object that is not one JSON object meeting the rules in [Application-Specific Roles](#application-specific-roles), or a `client/hello` over 16384 bytes makes `start()` fail. |
+| `json_arena_size` | `size_t` | `2048` | Size in bytes of a fixed internal-RAM scratch buffer that backs every JSON document the protocol task works with: the parse of each incoming protocol message and every message it builds, instead of PSRAM. Costs this many bytes of internal RAM permanently but removes PSRAM traffic from the protocol task on every message. The arena holds one document at a time: a parsed message is released before the reply it triggers (the `client/state` after a `server/activate`, a pairing reply, a re-handshake's second message) is built. The default covers one steady-state protocol message, including the FLAC stream-start header; a document larger than the budget on its own, such as a large track-metadata message or a `client/hello` carrying large [application support objects](#application-specific-roles), falls back to the platform heap, PSRAM where present (a metadata message arrives once per song, a hello once per connection). That holds on a 32-bit target, where ArduinoJson allocates each variant pool as one 1,024-byte block. Every freed block is wiped, so a document that held key material leaves none behind. Set to `0` to send every document to PSRAM. On host there is no PSRAM distinction, so the arena is just a fixed scratch buffer, and since a variant pool alone is 4 KB there, the default fits no document's pool on host. |
 | `message_trace` | `SendspinMessageTraceFn` | empty | Only in a build with `SENDSPIN_ENABLE_MESSAGE_TRACE` (host only): called with every protocol message's plaintext, on the protocol task. See [Message trace (host only)](#message-trace-host-only). |
 
 ---
@@ -1396,13 +1486,13 @@ Configuration passed to `client.add_player()`.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `audio_formats` | `std::vector<AudioSupportedFormatObject>` | `{}` | Audio formats the player supports, in priority order; advertised to the server during the hello handshake. The server selects one when establishing a stream. Must list at least one `FLAC` or `PCM` entry, the codecs every server supports; `OPUS` may be listed in addition when the build has the Opus decoder (`SENDSPIN_ENABLE_OPUS`). `start()` fails and logs otherwise. |
-| `audio_buffer_capacity` | `size_t` | `1000000` | Bytes of the shared inbound ring the player may hold as encoded audio (its quota; the ring is sized to include it). Each chunk is charged its stored size, so the client advertises the share that holds encoded frames at the smallest chunk size (2/3 of it) to the server; a server filling that share with frames under 144 bytes overruns the quota, and the excess is dropped with a warning. The advertised value is at most the ring's largest item so that any single chunk the server may send fits (621,312 bytes with the default ring, below the 666,666-byte share). The ring also holds the traffic that arrives while the oldest chunk is held (`derive_inbound_ring_bytes()` in `src/inbound_ring.h`), so the default quota yields a 1,242,704-byte ring; a visualizer's frame rate and the artwork channels' images add to it (1,641,776 bytes with one 128 KB artwork channel). Larger buffers absorb more jitter at the cost of memory. While the oldest chunk is held, the control messages and time replies have only that pass-through allowance; a sync task stalled in `on_audio_write()` or a server far over the advertised buffer can exhaust it, and an exhausted ring closes the connection with "ring pinned behind held items" ([The Inbound Ring](internals.md#the-inbound-ring)). |
+| `audio_formats` | `std::vector<AudioSupportedFormatObject>` | `{}` | Audio formats the player supports, in priority order; advertised to the server during the hello handshake. Each `stream/start` must name one of them (`bit_depth` aside for Opus), and a FLAC one carry a STREAMINFO that describes it (a narrower depth in the same whole bytes counts); the player refuses any other and ends the stream it would have replaced. Must list at least one `FLAC` or `PCM` entry, the codecs every server supports; `OPUS` may be listed in addition when the build has the Opus decoder (`SENDSPIN_ENABLE_OPUS`). Every entry needs `channels` and a `sample_rate`, and a `FLAC` or `PCM` entry a `bit_depth` of 1 to 32. `start()` fails and logs otherwise. |
+| `audio_buffer_capacity` | `size_t` | `1000000` | Bytes of the shared inbound ring the player may hold as encoded audio (its quota; the ring is sized to include it). Each chunk is charged its stored size, so the client advertises the share that holds encoded frames at the smallest chunk size (2/3 of it) to the server; a server filling that share with frames under 144 bytes overruns the quota, and the excess is dropped with a warning. The advertised value is at most the ring's largest item so that any single chunk the server may send fits (623,808 bytes with the default ring, below the 666,666-byte share). The ring also holds the traffic that arrives while the oldest chunk is held (`derive_inbound_ring_bytes()` in `src/inbound_ring.h`), so the default quota yields a 1,247,696-byte ring; a visualizer's frame rate and the artwork channels' images add to it (1,646,768 bytes with one 128 KB artwork channel). Larger buffers absorb more jitter at the cost of memory. While the oldest chunk is held, the control messages and time replies have only that pass-through allowance; a sync task stalled in `on_audio_output()` or a server far over the advertised buffer can exhaust it, and an exhausted ring closes the connection with "ring pinned behind held items" ([The Inbound Ring](internals.md#the-inbound-ring)). |
 | `fixed_delay_us` | `int32_t` | `0` | Fixed platform-level delay offset in microseconds (e.g., a known I2S pipeline delay). Applied on top of the user-adjustable output delay. |
-| `initial_output_delay_ms` | `uint16_t` | `0` | Initial value for the user-adjustable output delay in milliseconds. Overridden by the persisted value if a `SendspinPersistenceProvider` is set. |
+| `initial_output_delay_ms` | `uint16_t` | `0` | Initial value for the user-adjustable output delay in milliseconds. Overridden by the persisted value if a `SendspinPersistenceProvider` is set. A value over 5000 is clamped to 5000, as `update_output_delay()` does. |
 | `extra_startup_silence_ms` | `uint16_t` | `50` | Extra silence inserted at stream start, after the first playback notification and before the first decoded chunk reaches the sink. Added on top of the initial-sync priming silence to give the decode pipeline more slack to stay ahead of the sink, preventing the initial-playback stutter caused by the decoder briefly falling behind. Larger values trade a longer startup delay for more underflow protection; set to `0` to disable. |
-| `required_lead_time_ms` | `std::optional<uint16_t>` | unset (`150` with the default startup silence) | Startup lead in milliseconds reported to the server as `required_lead_time_ms`, measured from the server's transmission of a `stream/start` or `stream/clear` to the playback timestamp of the first chunk that can be played in full. Unset reports what the pipeline itself spends: the sync task's 25 ms priming silence, the configured `extra_startup_silence_ms`, and a 75 ms allowance for codec init, the first decode and the audio backend. Set it for an output with more startup latency than that allowance; a value below what the pipeline spends is raised to it. The server treats it as a hint and may give less lead. |
-| `min_buffer_ms` | `uint16_t` | `500` | Ongoing buffer duration in milliseconds reported to the server as `min_buffer_ms`: how much audio the player wants held ahead of playback during a stream to absorb network jitter and decode timing variance. Mostly relevant for live streams. The audio it represents must fit `audio_buffer_capacity` at the highest-bitrate entry in `audio_formats`. |
+| `required_lead_time_ms` | `std::optional<uint16_t>` | unset (`150` with the default startup silence) | Startup lead in milliseconds reported to the server as `required_lead_time_ms`, measured from the server's transmission of a `stream/start` or `stream/clear` to the playback timestamp of the first chunk that can be played in full. Unset reports what the pipeline itself spends: the sync task's 25 ms priming silence, the configured `extra_startup_silence_ms`, and a 75 ms allowance for codec init, the first decode and the audio backend. Set it for an output with more startup latency than that allowance; a value below what the pipeline spends is raised to it. The server treats it as a hint and may give less lead, except for a `stream/clear` with `from_timestamp`. While a stream runs it must also cover the audio the output buffers past `on_audio_output()`, which such a clear cannot recall (roles/player/v1.md "Timing parameters"). |
+| `min_buffer_ms` | `uint16_t` | `500` | Ongoing buffer duration in milliseconds reported to the server as `min_buffer_ms`: how much audio the player wants held ahead of playback during a stream to absorb network jitter and decode timing variance. Mostly relevant for live streams. The audio it represents must fit `audio_buffer_capacity` at the highest-bitrate entry in `audio_formats`. At most 5000 (roles/player/v1.md "client/state player object"); `start()` fails and logs over it. |
 | `psram_stack` | `bool` | `false` | Allocate sync/decode task stack in PSRAM (ESP-IDF only) |
 | `priority` | `unsigned` | `6` | FreeRTOS priority for the sync/decode task (ESP-IDF only). The default value, `6`, is one above the default `httpd_priority` (`5`). If you customize priorities, keep this above `httpd_priority` so the HTTP server task cannot starve the decoder during the initial burst of encoded audio that fills the buffer at stream start. |
 | `decode_buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement preference for the decode transfer buffer. `PREFER_EXTERNAL` tries SPIRAM first and falls back to internal RAM; `PREFER_INTERNAL` does the reverse. ESP-IDF only; ignored on host. |
@@ -1415,6 +1505,17 @@ Each entry in `audio_formats` is an `AudioSupportedFormatObject`:
 | `channels` | `uint8_t` | Number of audio channels |
 | `sample_rate` | `uint32_t` | Sample rate in Hz |
 | `bit_depth` | `uint8_t` | Bits per sample |
+
+---
+
+### MetadataRoleConfig
+
+Configuration passed to `client.add_metadata()`, which defaults it.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `title`, `artist`, `album_artist`, `album`, `artwork_url` | `bool` | `true` | Whether to keep that text field of `TrackMetadata`. A field set `false` is dropped as each state is parsed and reaches the listener as `nullopt`; `year`, `track` and `progress` are always kept. Each kept field costs its cap (255 bytes, 2048 for `artwork_url`) in the string of the deprecated `ServerMetadataStateObject`, reserved by `add_metadata()` through `operator new` (internal RAM on ESPHome), and in each of the three text blocks that carry states from the protocol task to the main loop, allocated by `start()`. With every field kept that is 3,068 bytes of string capacity and 9,204 bytes of blocks; with `{.artwork_url = false}`, 1,020 and 3,060. `start()` fails, logged, when the blocks cannot be allocated. |
+| `buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Memory placement preference for the text blocks. `PREFER_EXTERNAL` tries SPIRAM first and falls back to internal RAM; `PREFER_INTERNAL` does the reverse. ESP-IDF only; ignored on host. |
 
 ---
 
@@ -1464,7 +1565,7 @@ Configuration passed to `client.add_visualizer()`.
 
 | Field | Type | Description |
 |---|---|---|
-| `types` | `std::vector<VisualizerDataType>` | Data stream types to receive (`BEAT`, `LOUDNESS`, `F_PEAK`, `SPECTRUM`, `PEAK`); may be empty to request none |
+| `types` | `std::vector<VisualizerDataType>` | Data stream types to receive (`BEAT`, `LOUDNESS`, `F_PEAK`, `SPECTRUM`, `PEAK`); may be empty to request none. A type a stream serves outside them is dropped |
 | `rate_max` | `uint16_t` | Maximum periodic frames per second; set to the display refresh rate. Must be positive when `types` is non-empty, or `SendspinClient::start()` fails |
 | `spectrum` | `std::optional<VisualizerSpectrumConfig>` | Spectrum analysis parameters; required when `SPECTRUM` is in `types`, or `SendspinClient::start()` fails |
 
@@ -1472,7 +1573,7 @@ Configuration passed to `client.add_visualizer()`.
 
 | Field | Type | Description |
 |---|---|---|
-| `n_disp_bins` | `uint8_t` | Number of frequency bins to receive |
+| `n_disp_bins` | `uint8_t` | Number of frequency bins to receive; `start()` reserves this many for `on_spectrum_bins()`. A stream may serve fewer; one that serves more, or another `scale` or frequency range, drops its spectrum frames |
 | `scale` | `VisualizerSpectrumScale` | Frequency scale (`MEL`, `LOG`, or `LIN`) |
 | `f_min` | `uint16_t` | Minimum frequency in Hz |
 | `f_max` | `uint16_t` | Maximum frequency in Hz |
@@ -1483,34 +1584,24 @@ Configuration passed to `client.add_source()`. A value that breaks any rule belo
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `codec` | `SendspinCodecFormat` | `PCM` | `PCM` sends the capture bytes untouched; `OPUS` encodes each chunk into one CELT-only Opus packet (needs `SENDSPIN_ENABLE_OPUS`). `FLAC` is not accepted. `OPUS` costs the encoder state plus a micro-opus scratch arena for the source task (about 120 KB, PSRAM-preferring, allocated before the first Opus chunk is encoded), separate from the one the player's sync task holds. |
+| `codec` | `SendspinCodecFormat` | `PCM` | `PCM` sends the capture bytes untouched; `FLAC` encodes each chunk losslessly into one FLAC frame; `OPUS` encodes each chunk into one CELT-only Opus packet (needs `SENDSPIN_ENABLE_OPUS`). `FLAC` costs the micro-flac encoder (about 2 KB) and a chunk of scratch. `OPUS` costs the encoder state plus a micro-opus scratch arena for the source task (about 120 KB, PSRAM-preferring, allocated before the first Opus chunk is encoded), separate from the one the player's sync task holds. |
 | `sample_rate` | `uint32_t` | `48000` | Capture rate in Hz, more than 0. `OPUS` takes 8000, 12000, 16000, 24000, or 48000. |
-| `channels` | `uint8_t` | `2` | Capture channel count, at least 1 (1 or 2 for `OPUS`) |
+| `channels` | `uint8_t` | `2` | Capture channel count, at least 1 (at most 8 for `FLAC`, 1 or 2 for `OPUS`) |
 | `bit_depth` | `uint8_t` | `16` | 16, 24 (3 packed bytes), or 32; `OPUS` takes 16 |
-| `chunk_duration_ms` | `uint32_t` | `20` | Audio per chunk, 5 to 150 ms; one chunk with its header must fit one Noise transport message. `OPUS` takes 5, 10, 20, 40, or 60. |
+| `chunk_duration_ms` | `uint32_t` | `20` | Audio per chunk, 5 to 150 ms; one chunk with its header must fit one Noise transport message. `FLAC` needs at least 16 frames a chunk, and its worst-case frame, a little over the PCM, must fit too. `OPUS` takes 5, 10, 20, 40, or 60. |
 | `capture_buffer_ms` | `uint32_t` | `500` | More than 0 ms; about the longest network stall the stream rides out without a gap; a longer one resumes from live capture. A single write must fit in just under 5/8 of it. |
-| `opus_bitrate` | `uint32_t` | `128000` | Opus bitrate in bit/s, 500 to 512000; ignored for `PCM` |
-| `opus_complexity` | `uint8_t` | `2` | Opus encoder complexity, at most 10; ignored for `PCM` |
+| `opus_bitrate` | `uint32_t` | `128000` | Opus bitrate in bit/s, 500 to 512000; ignored for `PCM` and `FLAC` |
+| `opus_complexity` | `uint8_t` | `2` | Opus encoder complexity, at most 10; ignored for `PCM` and `FLAC` |
 | `line_sense` | `bool` | `false` | Advertise signal sensing; see `SourceRole::set_signal()` |
-| `buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Placement of the capture buffer and the chunk buffer (ESP-IDF only) |
+| `buffer_location` | `MemoryLocation` | `PREFER_EXTERNAL` | Placement of the capture buffer, the chunk buffer and a `FLAC` or `OPUS` encoder's chunk scratch (ESP-IDF only) |
 | `priority` | `unsigned` | `3` | FreeRTOS priority for the source task, below the protocol and httpd tasks (ESP-IDF only) |
 | `psram_stack` | `bool` | `false` | Allocate the source task stack in PSRAM (ESP-IDF only) |
 
-The capture buffer is allocated by the first `start()` and kept until the client is destroyed, since the capture thread may write at any time; the chunk buffer, which holds a few chunks for the protocol task to send, lives from each `start()` to its `stop()`.
+The capture buffer and an encoder's chunk scratch are allocated by the first `start()` and kept until the client is destroyed, since the capture thread may write at any time; the FLAC encoder itself is created by `add_source()`. The chunk buffer, which holds a few chunks for the protocol task to send, lives from each `start()` to its `stop()`.
 
 ---
 
 ## Enums Reference
-
-### ConnectionTrust
-
-| Value | Description |
-|---|---|
-| `NONE` | Sentinel or Pairing PSK was used; this server has not been paired |
-| `USER` | Long-term record matched; the server is paired |
-
-Reported via `SendspinClientListener::on_trust_changed` on admission and again after each
-successful in-band re-handshake. See [Trust Levels](#trust-levels).
 
 ### SendspinPairAbortReason
 
@@ -1523,7 +1614,7 @@ successful in-band re-handshake. See [Trust Levels](#trust-levels).
 | `USER_CANCELLED` | The pairing was cancelled by the user: by the server, or locally by `cancel_pairing_window()` while an attempt was waiting for the gesture |
 | `UNKNOWN` | Unrecognized abort reason from the server, or a client-local protocol error (which also closes the connection) |
 
-Delivered via `SendspinClientListener::on_pairing_failed`. An activation naming a pairing
+Delivered via `SendspinClientListener::on_pairing_aborted`. An activation naming a pairing
 method or format the client does not offer is answered with a `pair/abort` carrying
 `method_not_supported` and no listener callback at all; the connection stays open.
 
@@ -1546,13 +1637,13 @@ Listed in `SendspinClientConfig::pairing_code_out_channels` and advertised as th
 
 Listed in `SendspinClientConfig::pairing_code_formats` and advertised as the
 `dynamic_pairing_code` descriptor's `formats`; the server picks one of them and the chosen
-format arrives as the `format` argument of `on_display_pairing_code`.
+format arrives as the `format` argument of `on_pairing_code`.
 
 ### SendspinCodecFormat
 
 | Value | Description |
 |---|---|
-| `FLAC` | FLAC lossless audio |
+| `FLAC` | FLAC lossless audio; decodable by the player role and encodable by the source role |
 | `OPUS` | Opus lossy audio; decodable, and encodable by the source role, only in a build with `SENDSPIN_ENABLE_OPUS` |
 | `PCM` | Raw PCM audio |
 | `UNSUPPORTED` | Unsupported codec |
@@ -1595,7 +1686,7 @@ These represent commands the server can send to the player. The player advertise
 | `SHUTDOWN` | Device is shutting down |
 | `RESTART` | Device is restarting |
 | `USER_REQUEST` | User requested disconnect |
-| `UNAUTHORIZED` | Server requested an activity its trust level does not permit |
+| `UNAUTHORIZED` | Server declared activities or roles the session does not permit, or its pairing record was revoked |
 | `PAIRING_REQUIRED` | Server requested playback but the client requires pairing first |
 | `CONCURRENT_ATTEMPT` | Incoming connection rejected because another is already admitted. Distinct from the same-named `SendspinPairAbortReason`, which is specific to pairing |
 | `UNPAIRED` | Server unpaired this device via `server/unpair` |
@@ -1677,4 +1768,4 @@ Set with `SendspinClient::set_log_level()`. Only affects host builds; ESP-IDF bu
 | `PREFER_EXTERNAL` | Prefer SPIRAM, fall back to internal RAM (ESP-IDF only) |
 | `PREFER_INTERNAL` | Prefer internal RAM, fall back to SPIRAM (ESP-IDF only) |
 
-Used by `SendspinClientConfig::inbound_ring_location` to control where the shared inbound ring and the per-connection fallback buffers are allocated, by `SendspinClientConfig::noise_buffer_location` to control where the Noise transport's fragment reassembly and fragmentation buffers are allocated, by `PlayerRoleConfig::decode_buffer_location` to control where the player's decode transfer buffer is allocated, and by `SourceRoleConfig::buffer_location` to control where the source's capture and chunk buffers are allocated. Ignored on host platforms (no internal/external distinction).
+Used by `SendspinClientConfig::inbound_ring_location` to control where the shared inbound ring and the per-connection fallback buffers are allocated, by `SendspinClientConfig::noise_buffer_location` to control where the Noise transport's fragment reassembly and send buffers are allocated, by `PlayerRoleConfig::decode_buffer_location` to control where the player's decode transfer buffer is allocated, by `MetadataRoleConfig::buffer_location` to control where the metadata role's text blocks are allocated, and by `SourceRoleConfig::buffer_location` to control where the source's capture and chunk buffers are allocated. Ignored on host platforms (no internal/external distinction).

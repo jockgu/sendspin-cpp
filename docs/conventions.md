@@ -39,7 +39,7 @@ checklists in `.claude/skills/` apply these standards to a diff.
   listener (its one consumer callback is the host-only
   `SendspinClientConfig::message_trace`), a role thread calls only the
   data-path callbacks `docs/integration-guide.md` names for it
-  (`on_audio_write()` on the sync task, `on_image_decode()` on the artwork
+  (`on_audio_output()` on the sync task, `on_image_decode()` on the artwork
   decode thread, the visualizer data callbacks on its drain thread), and only
   the main loop calls the persistence and network providers: everything else a
   consumer hears it hears from the main loop's drain. A thread that must wait for the main loop to
@@ -52,9 +52,9 @@ checklists in `.claude/skills/` apply these standards to a diff.
 - State published from one writer thread to one reader thread uses a
   `ShadowSlot` (`src/platform/shadow_slot.h`), whichever side (if either) the
   main loop is on. State the main loop *reads* goes through the Inbox instead.
-  The values read by several threads without being consumed, the primary
-  admitted connection's time filter and server information, sit in
-  `ConnectionManager`'s own slot behind a leaf mutex (`time_filter()`,
+  The values read by several threads without being consumed, the admitted
+  connections' clocks and the primary's server information, sit in
+  `ConnectionManager`'s own slot behind a leaf mutex (`clock()`,
   `server_information()`), written by the protocol task; a flag read the same
   way is a plain atomic.
 - Event producers push through `push_event_or_log()` rather than hand-rolling
@@ -73,14 +73,16 @@ checklists in `.claude/skills/` apply these standards to a diff.
 - An event or a slot payload whose delivery must not survive its producer
   being torn down carries the producer's teardown generation and is checked
   against it at the drain (`push_event_or_log()` / `event_is_current()` for
-  events, `GenerationSlot` for a role's slots), rather than relying on the
-  ring or the slot being reset: a teardown that leaves other producers running
-  cannot reset it, and a drain can take a slot on either side of a teardown.
-- Callback dispatch must tolerate re-entrant teardown: a listener callback may
-  call back into the client. See "Re-entrant Teardown During Callback
-  Dispatch" in `docs/internals.md` for the guard patterns in use.
+  events, `GenerationSlot` or `ScheduledStateSlot` for a role's slots), rather
+  than relying on the ring or the slot being reset: a teardown that leaves
+  other producers running cannot reset it, and a drain can take a slot on
+  either side of a teardown.
+- No callback calls `loop()`, `start()` or `stop()` (see `client.h`), so no
+  teardown runs on the main loop beneath the drain that fired a callback, and
+  callback dispatch carries no re-entrancy guard. See "Callbacks During
+  Dispatch" in `docs/internals.md`.
 - A message handler on the protocol task does the connection work the message
-  calls for in place (an activation's trust check, admission and role
+  calls for in place (an activation's admissibility check, admission and role
   ownership, a pairing step, a `noise/handshake` re-handshake, the RAM commit
   of a pairing record), and hands role and consumer work on through Inbox
   slots, role item lists and buffers. It never calls a listener or a
@@ -91,11 +93,13 @@ checklists in `.claude/skills/` apply these standards to a diff.
   stamps the role's events and slot payloads with the new teardown generation,
   and the main loop runs the role's own half once per generation, through the
   role's `TeardownTracker` (`catch_up_teardown()`), before acting on anything
-  stamped with it. A role drain takes its slot before it catches up, then
-  applies only a payload stamped with the current generation.
+  stamped with it. A role drain takes (or peeks at) its slot before it
+  catches up, then applies only a payload stamped with the current
+  generation.
 - A protocol-task step has a bounded wait or none: the Noise DH operations, a
-  ring acquire bounded by `INBOUND_ACQUIRE_TIMEOUT_MS`, and a transport send
-  bounded by the transport's own send timeout; no step waits on an
+  ring acquire bounded by `INBOUND_ACQUIRE_TIMEOUT_MS`, a transport send
+  bounded by the transport's own send timeout, and a burst's yield-window
+  sleep (`YieldPacer`, kept below `INBOUND_ACQUIRE_TIMEOUT_MS`); no step waits on an
   asynchronous send's completion, and a goodbye is followed by its close at
   once. A released
   outbound attempt still connecting, whose destructor would join its
@@ -118,8 +122,7 @@ checklists in `.claude/skills/` apply these standards to a diff.
   state, never across a call that takes another library lock, a send, a
   listener or the persistence provider, so the library has no lock order to
   cite. The leaves are `ConnectionManager::published_mutex_`,
-  `RecordStore::mutex_`, the Inbox mutex, each
-  `SendspinTimeFilter`'s `state_mutex_`, the inbound ring's, each outbound
+  `RecordStore::mutex_`, the Inbox mutex, the inbound ring's, each outbound
   ring's, item lists' and protocol task command queue's own locks, the artwork
   role's slot mutex, `ShadowSlot`'s and the ESP server's pending-upgrade mutex. A
   change that would take a second library lock under one of them is a design
@@ -172,6 +175,25 @@ checklists in `.claude/skills/` apply these standards to a diff.
   Watch for aggressive inlining aggregating several frames into one.
 - Hot paths (per audio chunk, per binary message, per visualizer frame) do not
   allocate. Reuse persistent buffers; size them once with a stated derivation.
+- `operator new` is for construction, `add_*()` and `start()`: on ESPHome it
+  draws only on internal RAM and aborts when it fails. After `start()`, a
+  connection's handshake and admission and the messages that follow allocate
+  only through the `platform_malloc` family, whose failure refuses or closes
+  the connection or drops the message. A value with a bound is held inline
+  (`InlineText`, `InlineVector`, `EnumSet`, `std::array`), or viewed
+  (`std::span`, `std::string_view`) when it is configuration fixed from
+  `add_*()`, and text from a peer
+  is bounded where it is parsed: read in place, refused past its cap, or cut to
+  its field's size. Peer text a log line prints that no field bounds (a type, a
+  reason, an unrecognized value) is cut to `PEER_TEXT_LOG_BYTES`
+  (`peer_text_for_log()`). Bounded text in a public type or callback built
+  for views (`TrackMetadata`, `GroupState`, `ServerInformation`, the pairing
+  callbacks) is a `std::string_view` into storage the library keeps, valid
+  for as long as its declaration says; a public type
+  still holding `std::string` or `std::vector` is built from the inline value
+  on the thread that hands it to the consumer. `docs/internals.md` "Memory"
+  lists the `operator new` allocations that remain after `start()`, and
+  `sendspin_alloc_tests` counts them on the paths it walks.
 - Buffer and queue capacities are justified numbers. Derive related constants
   from each other (`constexpr size_t X = Y / 4;`) so they cannot drift apart,
   and do not grow a budget without recording why.
@@ -255,8 +277,12 @@ checklists in `.claude/skills/` apply these standards to a diff.
   contents, and which thread ran a step are reached only when no observable
   outcome distinguishes the correct path, and the test says so. A test file
   that reaches private members compiles with `-fno-access-control`, set on
-  that one translation unit in `tests/CMakeLists.txt` beside a comment naming
-  every member it reaches and why.
+  that one translation unit in `tests/CMakeLists.txt`. The file names each
+  private member it reaches, and why, once: a reach several of its tests
+  share (the protocol task played on the test thread, a role's `impl_`) at
+  the top of the file or on their fixture, and any other in the comment of
+  the test or helper that takes it. The comment beside the flag says only that the file
+  compiles with it and names what it reaches.
 - Elapsed time is never a pass/fail condition. A blocked call is proven by
   waiting with no timeout, by a value only the correct path can produce, or
   by a structural failure; hangs are caught by the suite watchdog and the
@@ -273,6 +299,10 @@ checklists in `.claude/skills/` apply these standards to a diff.
   narration ("previously", "used to", "now uses"), no phase or porting
   language, and no references to PR numbers as rationale. Cite the Sendspin
   protocol spec by section when a behavior is spec-driven.
+- Each fact has one home: the comment or doc at the code that owns it. A
+  copy elsewhere is a pointer, and only where the site would mislead without
+  it; a comment does not restate what a nearby comment, the code, or the
+  spec already says.
 - Documentation drift is a defect. A change in behavior is not complete until
   every description of that behavior is updated in the same PR:
 
@@ -286,7 +316,7 @@ checklists in `.claude/skills/` apply these standards to a diff.
 
 - `docs/internals.md` holds only facts that span files: the thread model,
   cross-thread channels, the protocol task's tick and the `loop()` drain order,
-  and invariants that hold
+  the allocation model, and invariants that hold
   across classes. Why a single function or member behaves as it does belongs
   in a comment at that function or member, and protocol behavior is cited
   from the spec rather than restated. Do not add test names or numeric

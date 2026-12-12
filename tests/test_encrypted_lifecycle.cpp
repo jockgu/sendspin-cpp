@@ -33,6 +33,8 @@
 #include "inbound_ring.h"
 #include "inbox.h"
 #include "lifecycle_test_fixtures.h"
+#include "log_capture.h"
+#include "metadata_role_impl.h"
 #include "platform/crypto.h"
 #include "platform/json_arena.h"
 #include "platform/logging.h"
@@ -75,6 +77,17 @@
 
 using namespace sendspin;  // NOLINT(google-build-using-namespace): test-local convenience
 
+// Private access. A test that plays the protocol task stops SendspinClient::protocol_task_ and
+// runs its steps on the test thread: protocol_tick(), process_json_message(), and the handlers
+// ConnectionManager::note_playback_activity() and handle_server_unpair() through
+// connection_manager_. A stand-in connection, with no handshake to promote it, is admitted
+// through install_admitted(), or pushed onto nursery_ for a real tick to promote, with a fresh
+// SendspinConnection::last_receive_time_us_ (protected), the liveness stamp a transport's receive
+// sets. Whether a record still resolves for this boot is asked through record_store_, and a
+// record write is owed and run apart from the RAM change through request_persist() and
+// flush_pending_persistence(). Metadata tests reach MetadataRole::impl_ to run the protocol
+// task's half of a teardown (cleanup()) on the test thread, or to read the role's slot.
+
 namespace {
 
 constexpr uint16_t RESUME_TEST_PORT = 18991;
@@ -92,6 +105,7 @@ constexpr uint16_t UNPAIR_RECORD_TEST_PORT = 19004;
 constexpr uint16_t UNPAIR_SENTINEL_TEST_PORT = 19005;
 constexpr uint16_t CONTROLLER_VALIDATION_TEST_PORT = 19006;
 constexpr uint16_t LEAVE_TEST_PORT = 19007;
+constexpr uint16_t HELLO_TEXT_TEST_PORT = 19008;
 constexpr uint16_t LEAVE_PAIRING_TEST_PORT = 19009;
 constexpr uint16_t REKEY_ROLE_SEND_TEST_PORT = 19010;
 constexpr uint16_t REPROVE_REHANDSHAKE_TEST_PORT = 19011;
@@ -108,6 +122,7 @@ constexpr uint16_t CLOCK_GATE_SYNCED_TEST_PORT = 19080;
 constexpr uint16_t CLOCK_GATE_UNSYNCED_TEST_PORT = 19081;
 constexpr uint16_t CLOCK_GATE_NO_PLAYER_TEST_PORT = 19082;
 constexpr uint16_t CLOCK_GATE_UNAVAILABLE_TEST_PORT = 19083;
+constexpr uint16_t CLOCK_GATE_LATER_PLAYER_TEST_PORT = 19087;
 constexpr uint16_t RESELECT_PAIRING_TEST_PORT = 19015;
 constexpr uint16_t ROLE_STATE_OBJECTS_TEST_PORT = 19016;
 constexpr uint16_t ROLE_ADDED_STATE_TEST_PORT = 19017;
@@ -126,12 +141,13 @@ constexpr uint16_t UNPAIRED_TOGGLE_OUTBOUND_TEST_PORT = 19095;
 constexpr uint16_t UNPAIRED_TOGGLE_REKEY_TEST_PORT = 19096;
 constexpr uint16_t UNPAIRED_TOGGLE_STOPPED_TEST_PORT = 19097;
 constexpr uint16_t UNPAIRED_TOGGLE_NURSERY_PAIRING_TEST_PORT = 19098;
+constexpr uint16_t UNPAIRED_BAD_METHOD_TEST_PORT = 19204;
 
 // Starts with no pairing records (unpaired: only the Sentinel PSK resolves), but captures every
-// record persisted via save_blob() to a record slot key, so the pairing-flow test below
+// record persisted via write_blob() to a record slot key, so the pairing-flow test below
 // can assert on the psk_id/server_id/psk that pairing generated and persisted, and hand the same
 // psk/psk_id back to the fake server for the follow-up in-band re-handshake. The
-// server/pair-finalize commit is RAM-only on the protocol task; the save_blob call this
+// server/pair-finalize commit is RAM-only on the protocol task; the write_blob call this
 // captures is the deferred flush from the next loop() tick (RecordStore::persist_records()).
 // Locked anyway, per the general rule that a test provider should not assume the library's
 // threading beyond its documented contract.
@@ -155,22 +171,24 @@ public:
         this->seeded_long_term_record_ = std::move(record);
     }
 
-    std::optional<std::vector<uint8_t>> load_blob(const std::string& key) override {
+    std::optional<size_t> read_blob(std::string_view key, std::span<uint8_t> out) override {
         if (key == persistence_keys::PAIRING_PSK && this->stored_pairing_psk_.has_value()) {
-            return blob_bytes(encode_pairing_psk(this->stored_pairing_psk_.value()));
+            return serve_blob(blob_bytes(encode_pairing_psk(this->stored_pairing_psk_.value())),
+                              out);
         }
         if (is_record_key(key) && this->seeded_long_term_record_.has_value()) {
-            return seeded_record_blob({this->seeded_long_term_record_.value()}, key);
+            return serve_blob(seeded_record_blob({this->seeded_long_term_record_.value()}, key),
+                              out);
         }
         return std::nullopt;
     }
 
-    bool save_blob(const std::string& key, const uint8_t* data, size_t len) override {
+    bool write_blob(std::string_view key, std::span<const uint8_t> data) override {
         if (!is_record_key(key) || key == persistence_keys::RECORD_ORDER) {
             return true;  // Keys other than the record slots are not under test here.
         }
         // A zeroed slot write frees that slot and carries no record to capture.
-        auto decoded = decode_pairing_record(data, len);
+        auto decoded = decode_pairing_record(data.data(), data.size());
         if (!decoded.has_value()) {
             return true;
         }
@@ -226,49 +244,30 @@ private:
     std::optional<SendspinPairingRecord> seeded_long_term_record_;
 };
 
-// Records on_trust_changed / on_pairing_succeeded notifications so the pairing-flow test can
-// assert both that pairing was reported successful and that trust was later upgraded to USER
-// once the post-pairing re-handshake completes. Callbacks fire from SendspinClient::loop() on
-// the test thread (see EventState's dispatch block), so no locking is needed here.
+// Records the pairing notifications so the pairing-flow test can assert that pairing was reported
+// successful, and in which order. Callbacks fire from SendspinClient::loop() on the test thread
+// (see EventState's dispatch block), so no locking is needed here.
 class RecordingClientListener : public SendspinClientListener {
 public:
-    void on_trust_changed(ConnectionTrust trust) override {
-        this->trust_history_.push_back(trust);
-    }
-
-    void on_pairing_started(const std::string& server_id) override {
-        this->pairing_started_server_id_ = server_id;
+    void on_pairing_attempt(std::string_view server_id) override {
+        this->pairing_started_server_id_ = std::string(server_id);
         this->pairing_started_seq_ = this->next_seq_++;
     }
 
-    void on_pairing_succeeded(const std::string& server_id) override {
-        this->pairing_succeeded_server_id_ = server_id;
+    void on_paired(std::string_view server_id) override {
+        this->pairing_succeeded_server_id_ = std::string(server_id);
         this->pairing_succeeded_seq_ = this->next_seq_++;
-        if (this->on_pairing_succeeded_hook) {
-            this->on_pairing_succeeded_hook();
+        if (this->on_paired_hook) {
+            this->on_paired_hook();
         }
     }
 
-    /// Runs inside on_pairing_succeeded(), for a test that reads state as of the callback.
-    std::function<void()> on_pairing_succeeded_hook;
+    /// Runs inside on_paired(), for a test that reads state as of the callback.
+    std::function<void()> on_paired_hook;
 
-    void on_pairing_failed(const std::string& server_id, SendspinPairAbortReason reason) override {
-        this->pairing_failed_server_id_ = server_id;
+    void on_pairing_aborted(std::string_view server_id, SendspinPairAbortReason reason) override {
+        this->pairing_failed_server_id_ = std::string(server_id);
         this->pairing_failed_reason_ = reason;
-    }
-
-    /// The trust reported last, or NONE before any report.
-    ConnectionTrust last_trust() const {
-        return this->trust_history_.empty() ? ConnectionTrust::NONE : this->trust_history_.back();
-    }
-
-    bool trust_ever_reached(ConnectionTrust trust) const {
-        for (const auto& t : this->trust_history_) {
-            if (t == trust) {
-                return true;
-            }
-        }
-        return false;
     }
 
     const std::optional<std::string>& pairing_started_server_id() const {
@@ -298,7 +297,6 @@ public:
     }
 
 private:
-    std::vector<ConnectionTrust> trust_history_;
     size_t next_seq_{0};
     std::optional<size_t> pairing_started_seq_;
     std::optional<size_t> pairing_succeeded_seq_;
@@ -354,13 +352,11 @@ TEST(EncryptedLifecycle, InBandRehandshakeResumesOperational) {
 
     // Initial handshake + hello + activate must bring the connection operational.
     pump_until(client, [&] { return client.is_connected(); });
-    auto info = client.get_server_information();
-    ASSERT_TRUE(info.has_value());
-    EXPECT_EQ(info->server_id, server_identity.peer_id());
+    EXPECT_EQ(refreshed_server_id(client), server_identity.peer_id());
     EXPECT_EQ(server.client_hello_count(), 1);
 
     // Trigger the in-band re-handshake on the ADMITTED connection (same PSK: this test isolates
-    // resumption from trust change, which is covered separately below).
+    // resumption from a change of PSK, which is covered separately below).
     ASSERT_TRUE(server.trigger_rehandshake(bundle.peer.record.psk_id, bundle.peer.psk));
 
     // The post-swap server/activate alone brings it back. The evidence is monotonic: the client
@@ -377,9 +373,7 @@ TEST(EncryptedLifecycle, InBandRehandshakeResumesOperational) {
     EXPECT_EQ(server.client_hello_count(), 1) << "client/hello must not be re-sent";
     EXPECT_EQ(server.activate_count(), 2) << "the server's first message under the new keys";
     // server_id is unchanged (same server, new session keys).
-    auto info2 = client.get_server_information();
-    ASSERT_TRUE(info2.has_value());
-    EXPECT_EQ(info2->server_id, server_identity.peer_id());
+    EXPECT_EQ(refreshed_server_id(client), server_identity.peer_id());
     EXPECT_FALSE(server.closed());
 
     client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
@@ -447,7 +441,7 @@ TEST(EncryptedLifecycle, AeadFailureOnOutboundConnectionDoesNotCrash) {
 }
 
 // Negative path: a post-re-handshake server/activate that the new PSK category cannot admit must
-// still go through the existing inadmissible-activate drop path (trust enforcement applies
+// still go through the existing inadmissible-activate drop path (the admissibility check applies
 // identically whether the activate follows the initial handshake or a re-handshake), closing with
 // the correct client/goodbye reason.
 TEST(EncryptedLifecycle, PostRehandshakeInadmissibleActivateDrops) {
@@ -490,6 +484,44 @@ TEST(EncryptedLifecycle, PostRehandshakeInadmissibleActivateDrops) {
     pump_for(client, 100);
 }
 
+// messaging.md "server/activate", first rejection rule: pairing_required only when enabling
+// unpaired access would make the whole activation admissible, pairing method included. A
+// Sentinel session declaring playback alongside pairing_psk stays inadmissible with unpaired
+// access on, so it is unauthorized; the same activation naming an offered method is the control.
+TEST(EncryptedLifecycle, UnpairedPlaybackWithUnusablePairingMethodIsUnauthorized) {
+    TestNetworkProvider network;
+    InMemoryPersistenceProvider persistence;
+    SendspinClientConfig config;
+    config.name = "Unpaired Bad Method Test Client";
+    config.server_port = UNPAIRED_BAD_METHOD_TEST_PORT;
+    config.static_pairing_code = "13572468";
+    SendspinClient client(config);
+    client.set_network_provider(&network);
+    client.set_persistence_provider(&persistence);
+    ASSERT_TRUE(client.start());
+
+    struct Row {
+        const char* method;
+        const char* expected;
+    };
+    for (const Row& row : {Row{"pairing_psk", "unauthorized"},
+                           // Control: an offered method keeps pairing_required.
+                           Row{"static_pairing_code", "pairing_required"}}) {
+        SCOPED_TRACE(row.method);
+        FakeEncryptedServerOptions options;
+        options.first_activities_json = R"(["playback","pairing"])";
+        options.first_roles_json = R"([])";
+        options.first_pairing_method = row.method;
+        FakeEncryptedServer server(server_url(UNPAIRED_BAD_METHOD_TEST_PORT),
+                                   std::string(NOISE_SUITE_CHACHAPOLY), Identity::generate().value(),
+                                   std::string(SENTINEL_PSK_ID), SENTINEL_PSK, options);
+        pump_until(client, [&] { return server.closed(); });
+        EXPECT_EQ(server.goodbye_reason(), std::optional<std::string>(row.expected));
+    }
+
+    client.stop();
+}
+
 // The hello must advertise a pairing method the server can actually start. pairing_psk is the
 // client-mandatory method and its PSK is auto-provisioned by the RecordStore on first boot, so it
 // is advertised even though nothing was persisted here; dynamic_pairing_code joins it because
@@ -528,6 +560,58 @@ TEST(EncryptedLifecycle, HelloAdvertisesPairingMethods) {
     pump_for(client, 100);
 }
 
+// messaging.md "client/hello": name and each device_info string are at most 64 bytes of UTF-8,
+// and a server closes a connection whose hello breaks a limit ("Communication"), so start() cuts
+// longer configured text at a character boundary rather than sending it.
+TEST(EncryptedLifecycle, HelloCutsNameAndDeviceInfoToTheirLimit) {
+    struct Row {
+        const char* field;
+        std::string configured;
+        std::string sent;
+    };
+    const Row rows[] = {
+        {"name", std::string(63, 'n') + "\xC3\xA9", std::string(63, 'n')},  // a 2-byte e-acute
+        {"product_name", std::string(65, 'p'), std::string(64, 'p')},
+        {"manufacturer", std::string(100, 'm'), std::string(64, 'm')},
+        {"software_version", std::string(65, 'v'), std::string(64, 'v')},
+    };
+    SendspinClientConfig config;
+    config.server_port = HELLO_TEXT_TEST_PORT;
+    config.name = rows[0].configured;
+    config.product_name = rows[1].configured;
+    config.manufacturer = rows[2].configured;
+    config.software_version = rows[3].configured;
+
+    PairedClientBundle bundle(config);
+    SendspinClient& client = bundle.client();
+    ASSERT_TRUE(bundle.start());
+    FakeEncryptedServer server(server_url(HELLO_TEXT_TEST_PORT),
+                               std::string(NOISE_SUITE_CHACHAPOLY), bundle.peer.server_identity,
+                               bundle.peer.record.psk_id, bundle.peer.psk);
+    pump_until(client, [&] { return client.is_connected(); });
+
+    JsonDocument doc;
+    for (const auto& message : server.messages()) {
+        if (message.type == "client/hello") {
+            ASSERT_EQ(deserializeJson(doc, reinterpret_cast<const char*>(message.body.data()),
+                                     message.body.size()),
+                      DeserializationError::Ok);
+        }
+    }
+    JsonObjectConst payload = doc["payload"].as<JsonObjectConst>();
+    ASSERT_FALSE(payload.isNull()) << "no client/hello was received";
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.field);
+        JsonVariantConst sent = std::string_view(row.field) == "name"
+                                    ? payload["name"]
+                                    : payload["device_info"][row.field];
+        EXPECT_EQ(sent.as<std::string>(), row.sent);
+    }
+
+    client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+    pump_for(client, 100);
+}
+
 // Full pairing-PSK flow end to end: the operator has already transferred a Pairing PSK to the
 // server out of band (a pairing token; see crypto/pairing_token.h), so the server's initial
 // handshake resolves it directly to PskCategory::PAIRING (spec: "pairing.method MUST be
@@ -539,8 +623,8 @@ TEST(EncryptedLifecycle, HelloAdvertisesPairingMethods) {
 // client/pair-finalize, the server acks, the client persists the record, and then, exactly like a
 // real server immediately rekeying onto the new PSK, the fake server triggers an in-band
 // re-handshake with the learned psk_id/psk. The connection must resume operational under the new
-// session with trust upgraded from PAIRING to USER (LONG_TERM).
-TEST(EncryptedLifecycle, PairingPskFlowPersistsAndUpgradesTrust) {
+// session, now paired: keyed by the long-term PSK instead of the Pairing PSK it started on.
+TEST(EncryptedLifecycle, PairingPskFlowPersistsAndPairsTheSession) {
     TestNetworkProvider network;
     PairingCapturePersistenceProvider persistence;
     // The Pairing PSK the operator "typed in" (e.g. via a pairing token): known to both the
@@ -560,7 +644,7 @@ TEST(EncryptedLifecycle, PairingPskFlowPersistsAndUpgradesTrust) {
 
     RecordingClientListener listener;
     std::optional<SendspinPairingRecord> committed_at_success;
-    listener.on_pairing_succeeded_hook = [&] {
+    listener.on_paired_hook = [&] {
         committed_at_success = persistence.committed_record();
     };
     SendspinClient client(config);
@@ -599,14 +683,15 @@ TEST(EncryptedLifecycle, PairingPskFlowPersistsAndUpgradesTrust) {
     EXPECT_EQ(pair_init->pairing_index, 1U);
     EXPECT_FALSE(pair_init->has_commit_b);
 
-    // handle_enter_pairing must fire on_pairing_started for the Pairing-PSK flow too, so the
+    // handle_enter_pairing must fire on_pairing_attempt for the Pairing-PSK flow too, so the
     // started/succeeded/failed callback trio stays method-agnostic.
     ASSERT_TRUE(listener.pairing_started_server_id().has_value())
-        << "on_pairing_started was never fired for the pairing-token (Pairing-PSK) flow";
+        << "on_pairing_attempt was never fired for the pairing-token (Pairing-PSK) flow";
     EXPECT_EQ(listener.pairing_started_server_id().value(), server_identity.peer_id());
 
     // The server's ack commits the record to RAM synchronously on the protocol task (see
-    // client.cpp's SERVER_PAIR_FINALIZE handler); the durable save_blob(RECORDS) this waits for
+    // client_dispatch.cpp's SERVER_PAIR_FINALIZE handler); the durable record-slot write_blob()
+    // this waits for
     // is the deferred flush from the next loop() tick (RecordStore::persist_records()).
     pump_until(client, [&] { return persistence.captured_record().has_value(); });
     auto captured = persistence.captured_record();
@@ -619,7 +704,7 @@ TEST(EncryptedLifecycle, PairingPskFlowPersistsAndUpgradesTrust) {
 
     // An application that acts on the callback (a reboot, say) must find the record durable.
     ASSERT_TRUE(committed_at_success.has_value())
-        << "on_pairing_succeeded fired before the record was committed to the provider";
+        << "on_paired fired before the record was committed to the provider";
     EXPECT_EQ(committed_at_success->psk_id, server.learned_psk_id().value());
 
     // The application must see the exchange begin before it sees it end. The ordering is
@@ -629,7 +714,7 @@ TEST(EncryptedLifecycle, PairingPskFlowPersistsAndUpgradesTrust) {
     ASSERT_TRUE(listener.pairing_started_seq().has_value());
     ASSERT_TRUE(listener.pairing_succeeded_seq().has_value());
     EXPECT_LT(listener.pairing_started_seq().value(), listener.pairing_succeeded_seq().value())
-        << "on_pairing_succeeded was delivered before on_pairing_started";
+        << "on_paired was delivered before on_pairing_attempt";
 
     // Rekey onto the newly paired PSK, exactly like the real server does immediately after
     // acking pair-finalize (see connection.h's note_pairing_finalize_ack()/provisional-timeout
@@ -637,21 +722,15 @@ TEST(EncryptedLifecycle, PairingPskFlowPersistsAndUpgradesTrust) {
     auto learned_psk = server.learned_psk();
     auto learned_psk_id = server.learned_psk_id();
     ASSERT_TRUE(learned_psk.has_value() && learned_psk_id.has_value());
+    EXPECT_FALSE(client.is_paired()) << "the session on the Pairing PSK read as paired";
     ASSERT_TRUE(server.trigger_rehandshake(learned_psk_id.value(), learned_psk.value()));
 
-    // The connection must resume operational under the new session, now with LONG_TERM/USER trust
-    // instead of the PAIRING/none trust it started with. Waited for with no timeout: is_connected()
-    // still reads true from before the re-handshake until a tick refreshes it, so only the trust
-    // the re-activation reports tells the new session apart, and a trust that is never upgraded
+    // The connection must resume operational under the new, paired session. Waited for with no
+    // timeout: is_connected() still reads true from before the re-handshake until a tick refreshes
+    // it, so only is_paired() tells the new session apart, and a session that never becomes paired
     // hangs here for the suite watchdog to name.
-    pump_until(client, [&] {
-        return listener.trust_ever_reached(ConnectionTrust::USER) && client.is_connected();
-    });
-    EXPECT_EQ(listener.last_trust(), ConnectionTrust::USER)
-        << "the rekeyed connection's trust must be the one reported last";
-    auto info = client.get_server_information();
-    ASSERT_TRUE(info.has_value());
-    EXPECT_EQ(info->server_id, server_identity.peer_id());
+    pump_until(client, [&] { return client.is_paired() && client.is_connected(); });
+    EXPECT_EQ(refreshed_server_id(client), server_identity.peer_id());
     EXPECT_FALSE(server.closed());
 
     client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
@@ -659,7 +738,7 @@ TEST(EncryptedLifecycle, PairingPskFlowPersistsAndUpgradesTrust) {
 }
 
 // Regression test for the "re-pair an already-connected client" bug: Music Assistant can
-// token-pair a client that is already admitted and operational (LONG_TERM trust). The server
+// token-pair a client that is already admitted and operational (a paired session). The server
 // does this by in-band re-handshaking the LIVE connection onto the Pairing PSK, which resets
 // first_activate_received_ exactly like any other re-handshake, then sends a fresh
 // server/activate declaring ["pairing"] with pairing.method=pairing_psk. That activate looks
@@ -718,9 +797,7 @@ TEST(EncryptedLifecycle, ReactivatePairingOnAlreadyAdmittedConnectionSendsPairFi
                                std::string(NOISE_SUITE_CHACHAPOLY), server_identity,
                                long_term_peer.record.psk_id, long_term_peer.psk, options);
 
-    pump_until(client, [&] {
-        return listener.trust_ever_reached(ConnectionTrust::USER) && client.is_connected();
-    });
+    pump_until(client, [&] { return client.is_paired() && client.is_connected(); });
 
     // Becoming operational the first time legitimately sends one client/state; only traffic
     // AFTER this point is what the regression check below cares about. Pump a little longer to
@@ -734,6 +811,9 @@ TEST(EncryptedLifecycle, ReactivatePairingOnAlreadyAdmittedConnectionSendsPairFi
     // is already streaming).
     ASSERT_TRUE(server.trigger_rehandshake(stored_pairing_psk.psk_id, pairing_psk_bytes, "pr"))
         << "Failed to start the in-band re-handshake onto the pairing PSK";
+    // The session on the Pairing PSK is no longer paired. Waited for with no timeout: a flag that
+    // stays true hangs here for the suite watchdog to name.
+    pump_until(client, [&] { return !client.is_paired(); });
 
     // The fixed client must reply with client/pair-finalize instead of hard-stalling; the
     // pre-fix client never sends it (it sends client/state instead, which a real server treats
@@ -761,7 +841,7 @@ TEST(EncryptedLifecycle, ReactivatePairingOnAlreadyAdmittedConnectionSendsPairFi
     // this shape happened to be sent): the started/succeeded pairing callbacks must fire, exactly
     // like a fresh pairing-PSK flow.
     ASSERT_TRUE(listener.pairing_started_server_id().has_value())
-        << "on_pairing_started was never fired for the re-pairing activate";
+        << "on_pairing_attempt was never fired for the re-pairing activate";
     EXPECT_EQ(listener.pairing_started_server_id().value(), server_identity.peer_id());
 
     pump_until(client, [&] { return listener.pairing_succeeded_server_id().has_value(); });
@@ -776,7 +856,7 @@ TEST(EncryptedLifecycle, ReactivatePairingOnAlreadyAdmittedConnectionSendsPairFi
 // Fail-open persistence: when the persistence provider rejects the pair-finalize record write
 // (e.g. storage full, write error), the pairing still completes for this boot. The RAM commit on
 // the protocol task is what the server's follow-up re-handshake resolves, so the connection
-// rekeys and upgrades trust exactly like the happy path; the rejected write happens later, at
+// rekeys onto the long-term PSK exactly like the happy path; the rejected write happens later, at
 // the deferred flush from loop() (where the provider is main-loop-only), and costs only a logged
 // durability warning: the record is lost at the next reboot. This is deliberate: a provider that
 // cannot write will not be fixed by aborting the pairing, so the device stays usable until
@@ -786,7 +866,7 @@ TEST(EncryptedLifecycle, PairingPskFlowRejectedPersistStillCompletesPairing) {
     TestNetworkProvider network;
     PairingCapturePersistenceProvider persistence;
     persistence.set_reject_pairing_records(true);
-    // As in PairingPskFlowPersistsAndUpgradesTrust: the fake server must connect using an
+    // As in PairingPskFlowPersistsAndPairsTheSession: the fake server must connect using an
     // accepted Pairing PSK directly (PskCategory::PAIRING), not Sentinel, now that the client
     // enforces pairing.method=pairing_psk iff the matched PSK IS the Pairing PSK.
     std::array<uint8_t, 32> pairing_psk_bytes{};
@@ -836,7 +916,7 @@ TEST(EncryptedLifecycle, PairingPskFlowRejectedPersistStillCompletesPairing) {
 
     // Rekey onto the new PSK, exactly like the real server does immediately after acking
     // pair-finalize. Unlike the retired fail-closed contract, the client CAN resolve the psk_id
-    // (the record is in RAM), so the re-handshake succeeds and trust upgrades to USER; only a
+    // (the record is in RAM), so the re-handshake succeeds and the session becomes paired; only a
     // reboot loses the pairing.
     auto learned_psk = server.learned_psk();
     auto learned_psk_id = server.learned_psk_id();
@@ -844,13 +924,10 @@ TEST(EncryptedLifecycle, PairingPskFlowRejectedPersistStillCompletesPairing) {
     ASSERT_TRUE(server.trigger_rehandshake(learned_psk_id.value(), learned_psk.value()));
 
     // Waited for with no timeout: is_connected() still reads true from before the re-handshake
-    // until a tick refreshes it, so only the trust the re-activation reports tells the new session
-    // apart, and a trust that is never upgraded hangs here for the suite watchdog to name.
-    pump_until(client, [&] {
-        return listener.trust_ever_reached(ConnectionTrust::USER) && client.is_connected();
-    });
-    EXPECT_EQ(listener.last_trust(), ConnectionTrust::USER)
-        << "Trust must upgrade to USER on the RAM-committed record";
+    // until a tick refreshes it, so only is_paired() tells the new session apart, and a session
+    // that never becomes paired on the RAM-committed record hangs here for the suite watchdog to
+    // name.
+    pump_until(client, [&] { return client.is_paired() && client.is_connected(); });
 
     client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
     pump_for(client, 100);
@@ -989,27 +1066,33 @@ TEST(EncryptedLifecycle, AvailabilityIsDeviceStateAndPublishesOnChange) {
     pump_for(client, 100);
 }
 
-// messaging.md "client/state": an available player reports its state only after clock
-// synchronization; a client with no active player, or an unavailable one, does not wait. The first
-// row is the control: every later row differs from it in one input.
-TEST(EncryptedLifecycle, ClientStateWaitsForClockSyncOnlyForAnAvailablePlayer) {
+// messaging.md "Clock Synchronization" and "stream/start": a connection whose player role is active
+// sends no client/state until its clock is synchronized, whatever `available` says, including the
+// update a later activation of the player requires; a client with no active player does not wait.
+// The first row is the control. The second differs from it in answer_time, the third and fourth
+// each differ from the second in one input, and the last adds a later activation to the third.
+TEST(EncryptedLifecycle, ClientStateWaitsForClockSyncWhileAPlayerIsActive) {
     struct Row {
         const char* name;
         uint16_t port;
-        bool with_player;
+        const char* first_roles;
+        const char* later_roles;  // A second activation once the first state is out, or none.
         bool answer_time;
         bool available;
         bool expect_state;
     };
     const Row rows[] = {
-        {"Control: available player, clock synced", CLOCK_GATE_SYNCED_TEST_PORT, true, true, true,
-         true},
-        {"available player, clock never synced", CLOCK_GATE_UNSYNCED_TEST_PORT, true, false, true,
-         false},
-        {"no player role, clock never synced", CLOCK_GATE_NO_PLAYER_TEST_PORT, false, false, true,
-         true},
-        {"unavailable player, clock never synced", CLOCK_GATE_UNAVAILABLE_TEST_PORT, true, false,
-         false, true},
+        {"Control: available player, clock synced", CLOCK_GATE_SYNCED_TEST_PORT, R"(["player@v1"])",
+         nullptr, true, true, true},
+        {"available player, clock never synced", CLOCK_GATE_UNSYNCED_TEST_PORT, R"(["player@v1"])",
+         nullptr, false, true, false},
+        {"no player role, clock never synced", CLOCK_GATE_NO_PLAYER_TEST_PORT, R"(["metadata@v1"])",
+         nullptr, false, true, true},
+        {"unavailable player, clock never synced", CLOCK_GATE_UNAVAILABLE_TEST_PORT,
+         R"(["player@v1"])", nullptr, false, false, false},
+        {"player activated after the first state, clock never synced",
+         CLOCK_GATE_LATER_PLAYER_TEST_PORT, R"(["metadata@v1"])", R"(["metadata@v1","player@v1"])",
+         false, true, true},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -1021,17 +1104,14 @@ TEST(EncryptedLifecycle, ClientStateWaitsForClockSyncOnlyForAnAvailablePlayer) {
         PairedClientBundle bundle(config);
         SendspinClient& client = bundle.client();
         CountingPlayerListener player_listener;
-        if (row.with_player) {
-            client.add_player(make_pcm_player_config()).set_listener(&player_listener);
-        } else {
-            client.add_metadata();
-        }
+        client.add_player(make_pcm_player_config()).set_listener(&player_listener);
+        client.add_metadata();
         ASSERT_TRUE(bundle.start());
         client.set_available(row.available);
 
         FakeEncryptedServerOptions options;
         options.answer_time = row.answer_time;
-        options.first_roles_json = row.with_player ? R"(["player@v1"])" : R"(["metadata@v1"])";
+        options.first_roles_json = row.first_roles;
         auto server = connect_paired_server(bundle.peer, row.port, std::move(options));
 
         // The first client/time shows the connection is operational.
@@ -1045,7 +1125,15 @@ TEST(EncryptedLifecycle, ClientStateWaitsForClockSyncOnlyForAnAvailablePlayer) {
         } else {
             pump_for(client, 300);
             EXPECT_EQ(server->client_state_count(), 0)
-                << "an available player reported its state before its clock synchronized";
+                << "an active player sent its initial state before its clock synchronized";
+        }
+        if (row.later_roles != nullptr) {
+            ASSERT_TRUE(server->send_app_json(
+                std::string(R"({"type":"server/activate","payload":{"activities":["playback"],)") +
+                R"("active_roles":)" + row.later_roles + "}}"));
+            pump_for(client, 300);
+            EXPECT_EQ(server->client_state_count(), 1)
+                << "the activated player was reported before its clock synchronized";
         }
 
         client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
@@ -1624,7 +1712,7 @@ TEST(EncryptedLifecycle, ActivateThatLosesPlaybackCapabilityRemovesTheRoles) {
     struct ClearRecordingMetadataListener : MetadataRoleListener {
         std::atomic<int> updates{0};
         std::atomic<int> clears{0};
-        void on_metadata(const ServerMetadataStateObject& /*m*/) override {
+        void on_track_metadata(const TrackMetadata& /*m*/) override {
             this->updates.fetch_add(1);
         }
         void on_metadata_clear() override {
@@ -1780,7 +1868,8 @@ TEST(EncryptedLifecycle, PairingActivateAfterARehandshakeThatAddsARoleSendsItsCl
 }
 
 /// Frees the manager's admitted slot, the way a drop does, without the teardown. Protocol-task
-/// work: the caller plays the task, or the client is not started.
+/// work: the caller plays the task, or the client is not started. Reaches
+/// ConnectionManager::admitted_, which otherwise only a drop's teardown frees.
 void release_admitted(ConnectionManager& manager) {
     for (auto& entry : manager.admitted_) {
         if (entry.conn != nullptr) {
@@ -1883,9 +1972,8 @@ public:
     /// every role this fixture drives.
     DispatchTestConnection() {
         this->apply_server_activate({SendspinActivity::PLAYBACK},
-                                    std::vector<std::string>{"player@v1", "controller@v1",
-                                                             "metadata@v1", "color@v1",
-                                                             "artwork@v1", "visualizer@v1"},
+                                    ActiveRoles{"player@v1", "controller@v1", "metadata@v1",
+                                                "color@v1", "artwork@v1", "visualizer@v1"},
                                     std::nullopt, std::nullopt);
     }
 
@@ -1895,7 +1983,7 @@ public:
     bool is_connected() const override {
         return true;
     }
-    SsErr send_text_message(const std::string& /*msg*/) override {
+    SsErr send_text_message(const char* /*text*/, size_t /*len*/) override {
         return SsErr::OK;
     }
     SsErr send_binary_message(const uint8_t* /*data*/, size_t /*len*/) override {
@@ -1911,7 +1999,8 @@ public:
     explicit DispatchTestClient(
         const char* name,
         size_t json_arena_size = SendspinClientConfig::DEFAULT_JSON_ARENA_SIZE,
-        PlayerRoleListener* player_listener = nullptr) {
+        PlayerRoleListener* player_listener = nullptr,
+        MetadataRoleConfig metadata_config = {}) {
         SendspinClientConfig config;
         config.name = name;
         // Port 0: an ephemeral listener nothing connects to; every message is delivered directly.
@@ -1919,7 +2008,7 @@ public:
         config.json_arena_size = json_arena_size;
         this->client_storage = std::make_unique<SendspinClient>(std::move(config));
         this->client_storage->set_network_provider(&this->network);
-        this->client_storage->add_metadata().set_listener(&this->listener);
+        this->client_storage->add_metadata(metadata_config).set_listener(&this->listener);
         // The other roles a delivered message can be dispatched to, so delivery runs their real
         // handlers. Without a player listener the sync task never starts and the player's stream
         // handlers find no item list to hand their codec header to.
@@ -2013,7 +2102,7 @@ TEST(EncryptedLifecycle, RoleTrafficBeforeAdmissionIsIgnored) {
     struct RecordingMetadataListener : MetadataRoleListener {
         std::atomic<int> updates{0};
         std::string last_title;
-        void on_metadata(const ServerMetadataStateObject& m) override {
+        void on_track_metadata(const TrackMetadata& m) override {
             this->last_title = m.title.value_or("");
             this->updates.fetch_add(1);
         }
@@ -2072,7 +2161,8 @@ TEST(EncryptedLifecycle, RoleTrafficBeforeAdmissionIsIgnored) {
 // the lifecycle ring (docs/conventions.md "Threading and cross-thread state").
 //
 // Control: the same handler takes the reply to a frame in flight, seeded the way
-// send_time_message() records one, since the stand-in has no transport to send it over.
+// send_time_message() records one (SendspinConnection's time_frame_tag_ and time_frame_sent_us_,
+// protected), since the stand-in has no transport to send it over.
 TEST(EncryptedLifecycle, ServerTimeIsTakenOnlyAsTheReplyToTheFrameInFlight) {
     SendspinClientConfig config;
     config.name = "Unsolicited Time Test Client";
@@ -2117,6 +2207,69 @@ TEST(EncryptedLifecycle, ServerTimeIsTakenOnlyAsTheReplyToTheFrameInFlight) {
     client.stop();
 }
 
+// Any connection keyed with the published Sentinel PSK can send a message of a type no handler
+// takes; its warning prints at most PEER_TEXT_LOG_BYTES of that type.
+TEST(EncryptedLifecycle, AnUnhandledTypeIsLoggedOnlyUpToTheBound) {
+    DispatchTestClient bundle("Unhandled Type Log Test Client");
+    DispatchTestConnection& conn = bundle.connection();
+
+    const std::string type(4 * PEER_TEXT_LOG_BYTES, 'x');
+    StderrCapture capture;
+    bundle.deliver(conn, R"({"type":")" + type + R"(","payload":{}})");
+    const std::string log = capture.release();
+    EXPECT_NE(log.find(type.substr(0, PEER_TEXT_LOG_BYTES)), std::string::npos)
+        << "Control: the type is logged at all: " << log;
+    EXPECT_EQ(log.find(type.substr(0, PEER_TEXT_LOG_BYTES + 1)), std::string::npos) << log;
+}
+
+// messaging.md "Binary Message ID Structure": a JSON body (ID 0) that is not a valid UTF-8 JSON
+// object with a type string and a payload object is a protocol error the client closes the
+// connection on, silently. Every connection's JSON goes through this one dispatch, admitted or
+// not. Kept open: a well-formed message of an unrecognized type, which messaging.md
+// "Communication" ignores, and an object nested past ArduinoJson's limit, which may be valid. Read
+// through accepts_app_sends(): the stand-in's is_connected() is always true, so it is false only
+// once the close detached the connection.
+TEST(EncryptedLifecycle, AMalformedJsonBodyClosesTheConnection) {
+    struct Row {
+        const char* name;
+        std::string body;
+        bool closes;
+    };
+    const std::string nested = std::string(ARDUINOJSON_DEFAULT_NESTING_LIMIT, '[') +
+                               std::string(ARDUINOJSON_DEFAULT_NESTING_LIMIT, ']');
+    const Row rows[] = {
+        {"Control: a recognized type", R"({"type":"server/state","payload":{}})", false},
+        {"Control: trailing whitespace", " {\"type\":\"server/state\",\"payload\":{}} \t\r\n",
+         false},
+        {"Control: an unrecognized type, with UTF-8 text",
+         "{\"type\":\"made/up\",\"payload\":{\"name\":\"Caf\xC3\xA9\"}}", false},
+        {"nested past the parser's limit",
+         R"({"type":"server/state","payload":{"_app":)" + nested + "}}", false},
+        {"empty body", "", true},
+        {"not UTF-8", "{\"type\":\"made/up\",\"payload\":{\"name\":\"Caf\xC3\"}}", true},
+        {"not JSON", "server/state", true},
+        {"truncated", R"({"type":"server/state","payload":{})", true},
+        {"trailing bytes", R"({"type":"server/state","payload":{}}garbage)", true},
+        {"a second value", R"({"type":"server/state","payload":{}} {})", true},
+        {"an array at the root", R"([{"type":"server/state","payload":{}}])", true},
+        {"an array at the root nested past the parser's limit", "[" + nested + "]", true},
+        {"null at the root", "null", true},
+        {"no type", R"({"payload":{}})", true},
+        {"a type that is not a string", R"({"type":5,"payload":{}})", true},
+        {"no payload", R"({"type":"server/state"})", true},
+        {"a payload that is not an object", R"({"type":"server/state","payload":[]})", true},
+    };
+    DispatchTestClient bundle("Malformed JSON Test Client");
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        DispatchTestConnection& conn = bundle.connection();
+
+        bundle.deliver(conn, row.body);
+
+        EXPECT_EQ(conn.accepts_app_sends(), !row.closes);
+    }
+}
+
 // messaging.md "server/state": each metadata object carries the role's full state, so what a
 // later object leaves out is gone rather than carried forward from the object before it.
 TEST(EncryptedLifecycle, MetadataStateReplacesRatherThanMerges) {
@@ -2142,10 +2295,197 @@ TEST(EncryptedLifecycle, MetadataStateReplacesRatherThanMerges) {
     EXPECT_FALSE(bundle.listener.last_had_progress) << "an omitted progress clears the position";
 }
 
+namespace {
+
+// One metadata state as a listener form handed it, its text copied, so the two forms compare
+struct MetadataCopy {
+    int64_t timestamp{};
+    std::optional<std::string> title;
+    std::optional<std::string> artist;
+    std::optional<std::string> album_artist;
+    std::optional<std::string> album;
+    std::optional<std::string> artwork_url;
+    std::optional<uint16_t> year;
+    std::optional<uint16_t> track;
+    std::optional<std::array<uint32_t, 3>> progress;
+    bool operator==(const MetadataCopy&) const = default;
+};
+
+std::optional<std::string> copy_text(std::optional<std::string_view> text) {
+    return text.has_value() ? std::optional<std::string>(*text) : std::nullopt;
+}
+
+std::optional<std::array<uint32_t, 3>> copy_progress(
+    const std::optional<MetadataProgressObject>& progress) {
+    if (!progress.has_value()) {
+        return std::nullopt;
+    }
+    return std::array<uint32_t, 3>{progress->track_progress, progress->track_duration,
+                                   progress->playback_speed};
+}
+
+MetadataCopy copy_of(const TrackMetadata& m) {
+    return {.timestamp = m.timestamp,
+            .title = copy_text(m.title),
+            .artist = copy_text(m.artist),
+            .album_artist = copy_text(m.album_artist),
+            .album = copy_text(m.album),
+            .artwork_url = copy_text(m.artwork_url),
+            .year = m.year,
+            .track = m.track,
+            .progress = copy_progress(m.progress)};
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+MetadataCopy copy_of(const ServerMetadataStateObject& m) {
+    return {.timestamp = m.timestamp,
+            .title = m.title,
+            .artist = m.artist,
+            .album_artist = m.album_artist,
+            .album = m.album,
+            .artwork_url = m.artwork_url,
+            .year = m.year,
+            .track = m.track,
+            .progress = copy_progress(m.progress)};
+}
+#pragma GCC diagnostic pop
+
+}  // namespace
+
+// MetadataRoleConfig: the listener is handed the text fields the role keeps and no value
+// for the others, and a kept field over its cap (roles/metadata/v1.md "server/state metadata
+// object") is cut to it at a character boundary, on every state that carries one: the warning the
+// connection logs once does not stand in for the value. A state without text has none. Both
+// listener forms are handed the same content, and on_track_metadata()'s text views storage of its
+// own rather than the strings the deprecated on_metadata() is handed, which carry the same text.
+TEST(EncryptedLifecycle, MetadataKeepsTheConfiguredFieldsCutToTheirCaps) {
+    struct BothFormsListener : MetadataRoleListener {
+        std::vector<MetadataCopy> views;
+        std::vector<MetadataCopy> strings;
+        std::vector<const char*> view_titles;    // Where each view's title points
+        std::vector<const char*> string_titles;  // Where each deprecated title points
+        void on_track_metadata(const TrackMetadata& metadata) override {
+            this->views.push_back(copy_of(metadata));
+            this->view_titles.push_back(metadata.title.has_value() ? metadata.title->data()
+                                                                   : nullptr);
+        }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        void on_metadata(const ServerMetadataStateObject& metadata) override {
+            this->strings.push_back(copy_of(metadata));
+            this->string_titles.push_back(metadata.title.has_value() ? metadata.title->data()
+                                                                     : nullptr);
+        }
+#pragma GCC diagnostic pop
+    };
+    BothFormsListener listener;  // Outlives the client
+    DispatchTestClient bundle(
+        "Metadata Fields Test Client", SendspinClientConfig::DEFAULT_JSON_ARENA_SIZE, nullptr,
+        MetadataRoleConfig{.artist = false, .album_artist = false, .album = false});
+    bundle.client_ref().metadata()->set_listener(&listener);
+    DispatchTestConnection& conn = bundle.connection();
+    bundle.admit(conn);
+
+    const auto state = [](int timestamp, const std::string& title, const std::string& url) {
+        return R"({"type":"server/state","payload":{"metadata":{"timestamp":)" +
+               std::to_string(timestamp) + R"(,"title":")" + title +
+               R"(","artist":"Band","album_artist":"Various","album":"Record",)"
+               R"("artwork_url":")" +
+               url +
+               R"(","year":1999,"track":4,"progress":{"track_progress":10,)"
+               R"("track_duration":2000,"playback_speed":1000}}}})";
+    };
+    // U+00E9 straddles the title's cap, so the cut lands before it.
+    const std::string straddling = std::string(MAX_METADATA_TEXT_BYTES - 1, 'a') + "\xC3\xA9";
+    const std::string long_url = "http://example.com/" + std::string(MAX_METADATA_URL_BYTES, 'u');
+    // Control: within their caps, the kept fields arrive as sent.
+    bundle.deliver(conn, state(1, "Song", "http://example.com/art.jpg"));
+    bundle.pump();
+    bundle.deliver(conn, state(2, straddling, long_url));
+    bundle.pump();
+    bundle.deliver(conn, state(3, std::string(MAX_METADATA_TEXT_BYTES + 1, 'b'), "http://x"));
+    bundle.pump();
+    bundle.deliver(conn, R"({"type":"server/state","payload":{"metadata":{"timestamp":4}}})");
+    bundle.pump();
+
+    struct Expected {
+        std::optional<std::string> title;
+        std::optional<std::string> artwork_url;
+        std::optional<uint16_t> year;
+    };
+    const Expected expected[] = {
+        {"Song", "http://example.com/art.jpg", 1999},
+        {straddling.substr(0, MAX_METADATA_TEXT_BYTES - 1),
+         long_url.substr(0, MAX_METADATA_URL_BYTES), 1999},
+        {std::string(MAX_METADATA_TEXT_BYTES, 'b'), "http://x", 1999},
+        {std::nullopt, std::nullopt, std::nullopt},
+    };
+    ASSERT_EQ(listener.views.size(), std::size(expected));
+    ASSERT_EQ(listener.strings.size(), std::size(expected));
+    for (size_t i = 0; i < std::size(expected); ++i) {
+        SCOPED_TRACE(i);
+        const MetadataCopy& got = listener.views[i];
+        EXPECT_EQ(got.timestamp, static_cast<int64_t>(i + 1));
+        EXPECT_EQ(got.title, expected[i].title);
+        EXPECT_EQ(got.artwork_url, expected[i].artwork_url);
+        EXPECT_EQ(got.artist, std::nullopt);
+        EXPECT_EQ(got.album_artist, std::nullopt);
+        EXPECT_EQ(got.album, std::nullopt);
+        EXPECT_EQ(got.year, expected[i].year) << "a field that is not text is always kept";
+        EXPECT_EQ(got.track.has_value(), expected[i].year.has_value());
+        EXPECT_EQ(got.progress.has_value(), expected[i].year.has_value());
+        EXPECT_TRUE(listener.strings[i] == got) << "the deprecated form carried other content";
+        if (expected[i].title.has_value()) {
+            EXPECT_NE(listener.view_titles[i], listener.string_titles[i])
+                << "the view reads the deprecated string";
+        }
+    }
+}
+
+// MetadataRole::get_track_duration_ms() reads the applied state's progress, whether or not a
+// listener is set: a state's track_duration while it is applied, 0 once a state without progress
+// replaces it, and 0 once the role's teardown has been caught up on the main loop.
+TEST(EncryptedLifecycle, TrackDurationReadsTheAppliedStateWithOrWithoutAListener) {
+    const std::string with_progress =
+        R"({"type":"server/state","payload":{"metadata":{"timestamp":1,"title":"Song",)"
+        R"("progress":{"track_progress":10,"track_duration":2000,"playback_speed":0}}}})";
+    const std::string without_progress =
+        R"({"type":"server/state","payload":{"metadata":{"timestamp":2,"title":"Song"}}})";
+    for (const bool with_listener : {true, false}) {
+        SCOPED_TRACE(with_listener ? "Control: with a listener" : "with no listener");
+        DispatchTestClient bundle("Track Duration Test Client");
+        MetadataRole& metadata = *bundle.client_ref().metadata();
+        if (!with_listener) {
+            metadata.set_listener(nullptr);
+        }
+        DispatchTestConnection& conn = bundle.connection();
+        bundle.admit(conn);
+
+        bundle.deliver(conn, with_progress);
+        bundle.pump();
+        EXPECT_EQ(metadata.get_track_duration_ms(), 2000U);
+        EXPECT_EQ(metadata.get_track_progress_ms(), 10U) << "paused: the snapshot";
+        bundle.deliver(conn, without_progress);
+        bundle.pump();
+        EXPECT_EQ(metadata.get_track_duration_ms(), 0U) << "a state without progress clears it";
+        bundle.deliver(conn, with_progress);
+        bundle.pump();
+        ASSERT_EQ(metadata.get_track_duration_ms(), 2000U);
+        metadata.impl_->cleanup();
+        bundle.pump();
+        EXPECT_EQ(metadata.get_track_duration_ms(), 0U) << "the teardown clears it";
+        EXPECT_EQ(metadata.get_track_progress_ms(), 0U);
+    }
+}
+
 // messaging.md "server/state": the first state a server sends for a role carries a past or
 // present timestamp, so the client is brought up to date, and a scheduled update may follow it
 // immediately. Both land before the main loop runs, and the state describing what is playing now
-// must still be applied rather than skipped in favor of the one timed to the next track.
+// must still be applied rather than skipped in favor of the one timed to the next track, which the
+// role holds until its moment. That the pending state is the scheduled one is read from the role's
+// slot (ScheduledStateSlot::slot_ read under the Inbox mutex, and text_of()): no observable
+// shows it before its deadline, which is kept out of the test's reach.
 TEST(EncryptedLifecycle, ImmediateMetadataSurvivesAScheduledStateInTheSameTick) {
     RecordingMetadataListener listener;
 
@@ -2183,6 +2523,18 @@ TEST(EncryptedLifecycle, ImmediateMetadataSurvivesAScheduledStateInTheSameTick) 
     EXPECT_EQ(listener.updates, 1)
         << "the state describing the current track was dropped for the scheduled one";
     EXPECT_EQ(listener.last_title, "Now Playing");
+
+    // The scheduled one waits in the slot rather than being dropped by the drain that applied the
+    // other. Read under the Inbox mutex, which the protocol task writes the slot under.
+    const MetadataRole::Impl& impl = *client.metadata()->impl_;
+    const std::optional<std::string> pending =
+        impl.event_state->slot.slot_.read([&impl](const auto& places) {
+            return places.pending ? std::optional<std::string>(
+                                        impl.text_of(places.oldest.state, MetadataField::TITLE)
+                                            .value_or("(no title)"))
+                                  : std::nullopt;
+        });
+    EXPECT_EQ(pending, "Next Track");
 
     client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
     pump_for(client, 100);
@@ -2422,9 +2774,295 @@ TEST(EncryptedLifecycle, EveryRoleMessageTypeRunsThroughItsHandler) {
         << "the server/command never reached the player";
     EXPECT_EQ(player_listener.stream_starts, 1) << "the stream/start never reached the player";
     EXPECT_EQ(player_listener.stream_ends, 1);
-    ASSERT_TRUE(bundle.client_ref().get_group_state().group_name.has_value())
+    EXPECT_EQ(bundle.client_ref().group_state().group_name, "Kitchen")
         << "the group/update never reached its handler";
-    EXPECT_EQ(*bundle.client_ref().get_group_state().group_name, "Kitchen");
+}
+
+namespace {
+
+// A group state or delta as a listener form or getter handed it, its text copied, so the forms
+// compare
+struct GroupCopy {
+    std::optional<SendspinPlaybackState> playback_state;
+    std::optional<std::string> group_id;
+    std::optional<std::string> group_name;
+    bool operator==(const GroupCopy&) const = default;
+};
+
+GroupCopy copy_of(const GroupState& group) {
+    return {group.playback_state, copy_text(group.group_id), copy_text(group.group_name)};
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+GroupCopy copy_of(const GroupUpdateObject& group) {
+    return {group.playback_state, group.group_id, group.group_name};
+}
+
+/// The client's group state as the deprecated getter returns it
+GroupCopy deprecated_group_state(const SendspinClient& client) {
+    return copy_of(client.get_group_state());
+}
+#pragma GCC diagnostic pop
+
+}  // namespace
+
+// messaging.md "group/update": the delta the listener is handed and the client's group state carry
+// a conforming group_id as sent, and a UUID, which a server not yet sending the specified format
+// sends, as base64url of its SHA-256 (the value GroupIdIsKeptNormalizedOrRejected derives). The
+// delta carries only the fields its message did, while the group state keeps the others; an empty
+// group_id and a null group_name clear their fields to empty, and a group_name over its cap is
+// cut. Both listener forms are handed the same delta and both getters return the same state, and
+// on_group_state() and group_state() view storage of their own rather than the strings of the
+// deprecated forms, which carry the same text.
+TEST(EncryptedLifecycle, GroupUpdateReachesBothFormsAsDeltaAndMergedState) {
+    struct BothFormsListener : SendspinClientListener {
+        std::optional<GroupCopy> view_delta;
+        std::optional<GroupCopy> string_delta;
+        const char* view_id{nullptr};    // Where the view's group_id points
+        const char* string_id{nullptr};  // Where the deprecated group_id points
+        void reset() {
+            this->view_delta.reset();
+            this->string_delta.reset();
+        }
+        void on_group_state(const GroupState& changes) override {
+            this->view_delta = copy_of(changes);
+            this->view_id = changes.group_id.has_value() ? changes.group_id->data() : nullptr;
+        }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        void on_group_update(const GroupUpdateObject& group) override {
+            this->string_delta = copy_of(group);
+            this->string_id = group.group_id.has_value() ? group.group_id->data() : nullptr;
+        }
+#pragma GCC diagnostic pop
+    };
+    BothFormsListener group_listener;  // Outlives the client
+    DispatchTestClient bundle("Group Id Test Client");
+    SendspinClient& client = bundle.client_ref();
+    client.set_listener(&group_listener);
+    DispatchTestConnection& conn = bundle.connection();
+    bundle.admit(conn);
+
+    const std::string conforming = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0";
+    const std::string normalized = "FjYvVmOHs89abpL7Cphsdsog6zoMEsvfvQspUB4MGN8";
+    const std::string long_name = std::string(MAX_FRIENDLY_NAME_BYTES, 'n') + "tail";
+    const std::string cut_name = long_name.substr(0, MAX_FRIENDLY_NAME_BYTES);
+    constexpr auto PLAYING = SendspinPlaybackState::PLAYING;
+    constexpr auto STOPPED = SendspinPlaybackState::STOPPED;
+    struct Row {
+        const char* what;
+        std::string payload;
+        GroupCopy delta;
+        GroupCopy state;
+    };
+    const Row rows[] = {
+        {"Control: a conforming id is held as sent",
+         R"("playback_state":"playing","group_id":")" + conforming + R"(","group_name":"Kitchen")",
+         {PLAYING, conforming, "Kitchen"},
+         {PLAYING, conforming, "Kitchen"}},
+        {"a UUID is normalized, and the delta carries it alone",
+         R"("group_id":"3f2504e0-4f89-41d3-9a0c-0305e82c3301")",
+         {std::nullopt, normalized, std::nullopt},
+         {PLAYING, normalized, "Kitchen"}},
+        {"an empty id and a null name clear their fields",
+         R"("playback_state":"stopped","group_id":"","group_name":null)",
+         {STOPPED, "", ""},
+         {STOPPED, "", ""}},
+        {"a name over its cap is cut",
+         R"("group_name":")" + long_name + R"(")",
+         {std::nullopt, std::nullopt, cut_name},
+         {STOPPED, "", cut_name}},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.what);
+        group_listener.reset();
+        bundle.deliver(conn, R"({"type":"group/update","payload":{)" + row.payload + "}}");
+        bundle.pump();
+        ASSERT_TRUE(group_listener.view_delta.has_value());
+        EXPECT_TRUE(*group_listener.view_delta == row.delta);
+        EXPECT_TRUE(group_listener.string_delta == group_listener.view_delta)
+            << "the deprecated delta carried other content";
+        const GroupState state = client.group_state();
+        EXPECT_TRUE(copy_of(state) == row.state);
+        EXPECT_TRUE(deprecated_group_state(client) == row.state);
+        if (!row.delta.group_id.value_or("").empty()) {
+            EXPECT_NE(group_listener.view_id, group_listener.string_id)
+                << "the delta's view reads the deprecated string";
+        }
+        if (!row.state.group_id.value_or("").empty()) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+            EXPECT_NE(state.group_id->data(), client.get_group_state().group_id->data())
+                << "group_state() reads the deprecated string";
+#pragma GCC diagnostic pop
+        }
+    }
+}
+
+namespace {
+
+// Records the state callbacks a listener form overrides, in order: "<form> <text>", then, when
+// `interrupt` is set, runs it from that first callback and logs "read <text>", the callback's
+// argument read again after it. Main loop only.
+class FormLog {
+public:
+    std::vector<std::string> calls;
+    std::function<void()> interrupt;
+
+protected:
+    template <typename ReadFn>
+    void log_state(const char* form, ReadFn read) {
+        this->calls.push_back(std::string(form) + " " + read());
+        if (std::function<void()> run = std::exchange(this->interrupt, nullptr)) {
+            run();
+            this->calls.push_back("read " + read());
+        }
+    }
+};
+
+// The metadata title in each form; a clear logs "clear"
+class NewMetadataForm : public MetadataRoleListener, public FormLog {
+public:
+    void on_track_metadata(const TrackMetadata& m) override {
+        this->log_state("new", [&m] { return std::string(m.title.value_or("")); });
+    }
+    void on_metadata_clear() override {
+        this->calls.emplace_back("clear");
+    }
+};
+
+// The group name in each form
+class NewGroupForm : public SendspinClientListener, public FormLog {
+public:
+    void on_group_state(const GroupState& changes) override {
+        this->log_state("new", [&changes] { return std::string(changes.group_name.value_or("")); });
+    }
+};
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+class OldMetadataForm : public MetadataRoleListener, public FormLog {
+public:
+    void on_metadata(const ServerMetadataStateObject& m) override {
+        this->log_state("old", [&m] { return m.title.value_or(""); });
+    }
+    void on_metadata_clear() override {
+        this->calls.emplace_back("clear");
+    }
+};
+
+class BothMetadataForms : public NewMetadataForm {
+public:
+    void on_metadata(const ServerMetadataStateObject& m) override {
+        this->log_state("old", [&m] { return m.title.value_or(""); });
+    }
+};
+
+class OldGroupForm : public SendspinClientListener, public FormLog {
+public:
+    void on_group_update(const GroupUpdateObject& group) override {
+        this->log_state("old", [&group] { return group.group_name.value_or(""); });
+    }
+};
+
+class BothGroupForms : public NewGroupForm {
+public:
+    void on_group_update(const GroupUpdateObject& group) override {
+        this->log_state("old", [&group] { return group.group_name.value_or(""); });
+    }
+};
+#pragma GCC diagnostic pop
+
+}  // namespace
+
+// Each state reaches on_track_metadata() and then the deprecated on_metadata(), so a listener
+// overriding either gets it and one overriding both gets both, the new form first. A teardown
+// the protocol task runs during on_track_metadata() (the test thread playing it) does not stop
+// the deprecated form: its clear comes on the next drain.
+TEST(EncryptedLifecycle, EachMetadataListenerFormGetsTheStateNewFormFirst) {
+    NewMetadataForm new_form;
+    OldMetadataForm old_form;
+    BothMetadataForms both_forms;
+    BothMetadataForms both_forms_torn_down;
+    enum class Interrupt : uint8_t { NONE, TEARDOWN };
+    struct Row {
+        const char* what;
+        MetadataRoleListener* listener;
+        FormLog* log;
+        Interrupt interrupt;
+        std::vector<std::string> calls;       // After the loop() that applies the state
+        std::vector<std::string> next_calls;  // Added by the loop() after it
+    };
+    const Row rows[] = {
+        {"on_track_metadata() alone", &new_form, &new_form, Interrupt::NONE, {"new Song"}, {}},
+        {"on_metadata() alone", &old_form, &old_form, Interrupt::NONE, {"old Song"}, {}},
+        {"Control: both, the new form first",
+         &both_forms,
+         &both_forms,
+         Interrupt::NONE,
+         {"new Song", "old Song"},
+         {}},
+        {"the protocol task's teardown during on_track_metadata()",
+         &both_forms_torn_down,
+         &both_forms_torn_down,
+         Interrupt::TEARDOWN,
+         {"new Song", "read Song", "old Song"},
+         {"clear"}},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.what);
+        DispatchTestClient bundle("Metadata Form Test Client");
+        SendspinClient& client = bundle.client_ref();
+        client.metadata()->set_listener(row.listener);
+        if (row.interrupt == Interrupt::TEARDOWN) {
+            row.log->interrupt = [&client] { client.metadata()->impl_->cleanup(); };
+        }
+        DispatchTestConnection& conn = bundle.connection();
+        bundle.admit(conn);
+        bundle.deliver(conn, metadata_state_json(1, "Song"));
+        // One drain at a time: a teardown's clear waits for the drain after the one that queued it.
+        client.loop();
+        EXPECT_EQ(row.log->calls, row.calls);
+        std::vector<std::string> after = row.calls;
+        after.insert(after.end(), row.next_calls.begin(), row.next_calls.end());
+        client.loop();
+        EXPECT_EQ(row.log->calls, after);
+    }
+}
+
+// The group twin of EachMetadataListenerFormGetsTheStateNewFormFirst: each group/update reaches
+// on_group_state() and then the deprecated on_group_update().
+TEST(EncryptedLifecycle, EachGroupListenerFormGetsTheUpdateNewFormFirst) {
+    NewGroupForm new_form;
+    OldGroupForm old_form;
+    BothGroupForms both_forms;
+    struct Row {
+        const char* what;
+        SendspinClientListener* listener;
+        FormLog* log;
+        std::vector<std::string> calls;
+    };
+    const Row rows[] = {
+        {"on_group_state() alone", &new_form, &new_form, {"new Kitchen"}},
+        {"on_group_update() alone", &old_form, &old_form, {"old Kitchen"}},
+        {"Control: both, the new form first",
+         &both_forms,
+         &both_forms,
+         {"new Kitchen", "old Kitchen"}},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.what);
+        DispatchTestClient bundle("Group Form Test Client");
+        SendspinClient& client = bundle.client_ref();
+        client.set_listener(row.listener);
+        DispatchTestConnection& conn = bundle.connection();
+        bundle.admit(conn);
+        bundle.deliver(conn, R"({"type":"group/update","payload":{"group_name":"Kitchen"}})");
+        bundle.pump();
+        EXPECT_EQ(row.log->calls, row.calls);
+        EXPECT_EQ(client.group_state().group_name, std::optional<std::string_view>("Kitchen"));
+    }
 }
 
 // Role traffic reaches a role only from the admitted connection that owns it, not from any
@@ -2470,11 +3108,12 @@ TEST(EncryptedLifecycle, RoleDispatchFollowsOwnership) {
 /// A stand-in that keeps every client/state it is asked to send.
 class StateCapturingConnection : public DispatchTestConnection {
 public:
-    SsErr send_text_message(const std::string& msg) override {
+    SsErr send_text_message(const char* text, size_t len) override {
+        const std::string msg(text, len);
         if (msg.find("client/state") != std::string::npos) {
             this->states.push_back(msg);
         }
-        return DispatchTestConnection::send_text_message(msg);
+        return DispatchTestConnection::send_text_message(text, len);
     }
 
     std::vector<std::string> states;
@@ -2503,7 +3142,8 @@ TEST(EncryptedLifecycle, ClientStateCarriesOnlyTheOwnedRoles) {
         conn->last_receive_time_us_.store(static_cast<uint32_t>(platform_time_us()),
                                           std::memory_order_relaxed);
         bundle.client_ref().connection_manager_->install_admitted(conn, row.owned_roles);
-        // Unavailable, so a player's state does not wait for the clock.
+        // A clock measurement, so a player's state does not wait for one.
+        conn->time_filter().update(0, 1000, platform_time_us());
         bundle.client_ref().set_available(false);
         bundle.pump();
 
@@ -2535,13 +3175,14 @@ TEST(EncryptedLifecycle, AReplyBuiltInsideAHandlerHasTheArenaToItself) {
     {
         SendspinArenaAllocator alone(ARENA_BYTES);
         ParsedJsonMessage parsed(alone);
-        ASSERT_TRUE(parsed.parse(activate.data(), activate.size()));
+        ASSERT_EQ(parsed.parse(activate.data(), activate.size()), JsonParseResult::OBJECT);
         parse_end = alone.offset_;
     }
     size_t smallest_reply_peak = 0;
     {
         SendspinArenaAllocator alone(ARENA_BYTES);
-        format_client_leave_message(alone);
+        JsonDocument leave = make_json_document(alone);
+        build_client_leave_message(leave);
         smallest_reply_peak = alone.high_water();
     }
 
@@ -2549,14 +3190,15 @@ TEST(EncryptedLifecycle, AReplyBuiltInsideAHandlerHasTheArenaToItself) {
     auto conn = std::make_shared<StateCapturingConnection>();
     // A paired server, whose playback activations are admissible (the stand-in's default Sentinel
     // category would have the activate dropped instead).
-    conn->set_noise_handshake_result(test_peer_id("arena-release-server"), PskCategory::LONG_TERM,
-                                     "arena-release-psk-id");
+    conn->set_noise_handshake_result(id_text(test_peer_id("arena-release-server")),
+                                     PskCategory::LONG_TERM, id_text("arena-release-psk-id"));
     conn->set_client_hello_sent(true);
     conn->set_server_hello_received(true);
     conn->last_receive_time_us_.store(static_cast<uint32_t>(platform_time_us()),
                                       std::memory_order_relaxed);
     bundle.client_ref().connection_manager_->install_admitted(conn, ALL_ROLES_MASK);
-    // Unavailable, so a player's state does not wait for the clock.
+    // A clock measurement, so a player's state does not wait for one.
+    conn->time_filter().update(0, 1000, platform_time_us());
     bundle.client_ref().set_available(false);
     bundle.pump();
     ASSERT_FALSE(conn->states.empty()) << "the connection never became operational";
@@ -2577,11 +3219,12 @@ TEST(EncryptedLifecycle, AReplyBuiltInsideAHandlerHasTheArenaToItself) {
 // admitted slot at that moment.
 class StateRecordingConnection : public DispatchTestConnection {
 public:
-    SsErr send_text_message(const std::string& msg) override {
+    SsErr send_text_message(const char* text, size_t len) override {
+        const std::string msg(text, len);
         if (msg.find("client/state") != std::string::npos) {
             this->state_sent_while_admitted.push_back(this->is_admitted());
         }
-        return DispatchTestConnection::send_text_message(msg);
+        return DispatchTestConnection::send_text_message(text, len);
     }
 
     std::vector<bool> state_sent_while_admitted;
@@ -2596,15 +3239,16 @@ public:
 // those are owed the initial state as well.
 //
 // Driven through the protocol task's own tick from the nursery, so the order under test is the
-// one a real promotion runs. The stand-in sends inline, which makes "was it admitted when the state
-// left" a plain read instead of a race against a socket. Every row runs with unpaired access, the
-// setting that makes its activation admissible on a Sentinel or Pairing PSK session. The pairing
-// row matches the Pairing PSK and selects pairing_psk, whose entry sends client/pair-init and
-// client/pair-finalize at once; those are not client/state, so the count below ignores them.
+// one a real promotion runs. The stand-in sends inline, which makes "was it admitted when the
+// state left" a plain read instead of a race against a socket. Every row runs with unpaired
+// access, the setting that makes its activation admissible on a Sentinel or Pairing PSK session.
+// The pairing row matches the Pairing PSK and selects pairing_psk, whose entry sends
+// client/pair-init and client/pair-finalize at once; those are not client/state, so the count
+// below ignores them.
 TEST(EncryptedLifecycle, TheFirstClientStateLeavesOnlyOnceTheConnectionIsAdmitted) {
     struct Row {
         const char* label;
-        std::vector<SendspinActivity> activities;
+        ActivitySet activities;
         std::optional<SendspinPairMethod> pairing_method;
     };
     const Row rows[] = {
@@ -2625,14 +3269,14 @@ TEST(EncryptedLifecycle, TheFirstClientStateLeavesOnlyOnceTheConnectionIsAdmitte
         if (row.pairing_method.has_value()) {
             const auto& pairing_psk = bundle.client_ref().record_store_->pairing_psk();
             ASSERT_TRUE(pairing_psk.has_value());
-            conn->set_noise_handshake_result(test_peer_id("state-after-admission-server"),
-                                             PskCategory::PAIRING, pairing_psk->psk_id);
+            conn->set_noise_handshake_result(id_text(test_peer_id("state-after-admission-server")),
+                                             PskCategory::PAIRING, id_text(pairing_psk->psk_id));
             // The count the activate-event drain takes for every pairing server/activate.
             conn->bump_pairing_index();
         }
         // No player in the active set: an active player's state also waits for clock sync, which
         // lands after admission by itself and would hide the gate under test.
-        conn->apply_server_activate(row.activities, std::vector<std::string>{"metadata@v1"},
+        conn->apply_server_activate(row.activities, ActiveRoles{"metadata@v1"},
                                     row.pairing_method, std::nullopt);
         conn->set_client_hello_sent(true);
         conn->set_server_hello_received(true);
@@ -2669,12 +3313,12 @@ public:
 
 // The protocol tick's liveness scan reads the admitted connection's last-arrival stamp: a
 // connection whose last arrival is older than the timeout is dropped with a restart goodbye
-// (messaging.md "client/goodbye"), and one heard from just now stays current. The stamp is set
-// directly rather than aged by waiting, and the timeout is the manager's own, default-derived and
-// tens of seconds, so no scheduling stall can age the control row past it. The stand-in is
-// promoted from the nursery by a real tick, so it holds the slot the way an established
-// connection does; as a Sentinel-category playback connection it is admissible only with unpaired
-// access on.
+// (messaging.md "client/goodbye"), and one heard from just now stays current. The stamp
+// (last_receive_time_us_) is set directly rather than aged by waiting, and the timeout is the
+// manager's own (liveness_timeout_us_), default-derived and tens of seconds, so no scheduling
+// stall can age the control row past it. The stand-in is promoted from the nursery by a real
+// tick, so it holds the slot the way an established connection does; as a Sentinel-category
+// playback connection it is admissible only with unpaired access on.
 TEST(EncryptedLifecycle, LivenessTickDropsOnlyAStaleCurrentConnection) {
     struct Row {
         const char* label;
@@ -2868,8 +3512,8 @@ TEST(EncryptedLifecycle, SeveralRecordChangesInOneTickWriteEachTouchedKeyOnce) {
     const size_t writes_before = record_writes(persistence);
 
     DispatchTestConnection conn;
-    conn.set_noise_handshake_result(unpairing_record.server_id, PskCategory::LONG_TERM,
-                                    unpairing_record.psk_id);
+    conn.set_noise_handshake_result(id_text(unpairing_record.server_id), PskCategory::LONG_TERM,
+                                    id_text(unpairing_record.psk_id));
     {
         // What note_playback_activity() does when a long-term connection takes playback.
         EXPECT_TRUE(client.record_store_->note_record_played(played_record.psk_id));
@@ -2884,9 +3528,9 @@ TEST(EncryptedLifecycle, SeveralRecordChangesInOneTickWriteEachTouchedKeyOnce) {
         << "the tick's record changes must write each touched key once";
     EXPECT_EQ(persistence.save_attempts(persistence_keys::RECORD_ORDER), 1)
         << "two changes that both move the order must write it once";
-    EXPECT_EQ(persistence.save_attempts(persistence_keys::record_slot_key(2)), 1)
+    EXPECT_EQ(persistence.save_attempts(slot_key(2)), 1)
         << "the unpair must write its own slot once";
-    EXPECT_EQ(persistence.save_attempts(persistence_keys::record_slot_key(0)), 0)
+    EXPECT_EQ(persistence.save_attempts(slot_key(0)), 0)
         << "a recency move must not rewrite the played record's slot";
     // Control: the writes carry both changes, so this is coalescing rather than a lost write.
     // Least recently used first, so the played record comes last.
@@ -2922,7 +3566,8 @@ TEST(EncryptedLifecycle, APlaybackThatMovesNothingWritesNothing) {
     ConnectionManager& manager = *client.connection_manager_;
 
     auto conn = std::make_shared<DispatchTestConnection>();
-    conn->set_noise_handshake_result(older.server_id, PskCategory::LONG_TERM, older.psk_id);
+    conn->set_noise_handshake_result(id_text(older.server_id), PskCategory::LONG_TERM,
+                                     id_text(older.psk_id));
     conn->apply_server_activate({SendspinActivity::PLAYBACK}, std::nullopt, std::nullopt,
                                 std::nullopt);
 
@@ -2982,7 +3627,8 @@ TEST(EncryptedLifecycle, AnEvictionBeforeTheFlushSparesTheRecordJustPlayed) {
     ConnectionManager& manager = *client.connection_manager_;
 
     auto conn = std::make_shared<DispatchTestConnection>();
-    conn->set_noise_handshake_result(played.server_id, PskCategory::LONG_TERM, played.psk_id);
+    conn->set_noise_handshake_result(id_text(played.server_id), PskCategory::LONG_TERM,
+                                     id_text(played.psk_id));
     conn->apply_server_activate({SendspinActivity::PLAYBACK}, std::nullopt, std::nullopt,
                                 std::nullopt);
     {
@@ -2995,7 +3641,7 @@ TEST(EncryptedLifecycle, AnEvictionBeforeTheFlushSparesTheRecordJustPlayed) {
 
     // What a protocol-task pair-finalize at capacity does, landing before the flush.
     SendspinPairingRecord incoming = make_record_for(Identity::generate().value());
-    ASSERT_TRUE(client.record_store_->store_record_superseding(incoming,
+    ASSERT_TRUE(client.record_store_->store_record_superseding(PairingRecord(incoming),
                                                                manager.open_connection_psk_ids()));
 
     EXPECT_TRUE(
@@ -3048,7 +3694,7 @@ TEST(EncryptedLifecycle, StopFlushesARecordChangeMadeAfterTheLastTick) {
 
 // The last-played server_id lives under its own key, so a flush that owes only that write must
 // leave every record key alone: rewriting a record slot for a handoff would be an NVS erase cycle
-// nothing asked for.
+// nothing asked for. SendspinClient::note_last_played_server() owes that one write.
 TEST(EncryptedLifecycle, ALastPlayedOnlyFlushWritesNoRecordKey) {
     Identity paired_identity = Identity::generate().value();
     SendspinPairingRecord paired_record = make_record_for(paired_identity);
@@ -3104,8 +3750,8 @@ TEST(EncryptedLifecycle, APlayingGroupDoesNotMakeAnIdleServerTheLastPlaybackOne)
     ConnectionManager& manager = *client.connection_manager_;
 
     auto conn = std::make_shared<DispatchTestConnection>();
-    conn->set_noise_handshake_result(server_identity.peer_id(), PskCategory::SENTINEL,
-                                     /*psk_id=*/"");
+    conn->set_noise_handshake_result(id_text(server_identity.peer_id()), PskCategory::SENTINEL,
+                                     /*psk_id=*/IdText{});
     conn->apply_server_activate({}, std::nullopt, std::nullopt, std::nullopt);
     {
         manager.install_admitted(conn, conn->get_active_role_mask());
@@ -3120,7 +3766,7 @@ TEST(EncryptedLifecycle, APlayingGroupDoesNotMakeAnIdleServerTheLastPlaybackOne)
     tick(client);
     tick(client);
 
-    ASSERT_EQ(client.get_group_state().playback_state, SendspinPlaybackState::PLAYING)
+    ASSERT_EQ(client.group_state().playback_state, SendspinPlaybackState::PLAYING)
         << "the group/update never reached the client";
     EXPECT_FALSE(persistence.blob(persistence_keys::LAST_PLAYED).has_value())
         << "a server that never declared 'playback' became the last-playback server";
@@ -3150,7 +3796,7 @@ TEST(EncryptedLifecycle, APlayingGroupDoesNotMakeAnIdleServerTheLastPlaybackOne)
 TEST(EncryptedLifecycle, OnlyPlaybackOnTheAdmittedConnectionMovesRecency) {
     struct Row {
         const char* name;
-        std::vector<SendspinActivity> activities;
+        ActivitySet activities;
         bool admitted;
         std::vector<uint8_t> expected_order;
     };
@@ -3184,7 +3830,8 @@ TEST(EncryptedLifecycle, OnlyPlaybackOnTheAdmittedConnectionMovesRecency) {
         ConnectionManager& manager = *client.connection_manager_;
 
         auto conn = std::make_shared<DispatchTestConnection>();
-        conn->set_noise_handshake_result(older.server_id, PskCategory::LONG_TERM, older.psk_id);
+        conn->set_noise_handshake_result(id_text(older.server_id), PskCategory::LONG_TERM,
+                                         id_text(older.psk_id));
         conn->apply_server_activate(row.activities, std::nullopt, std::nullopt, std::nullopt);
         {
             if (row.admitted) {
@@ -3272,7 +3919,8 @@ TEST(EncryptedLifecycle, PersistedRecencyFollowsPlaybackActivates) {
 
 // A store that cannot take the writes does not undo the RAM decisions the locked handlers already
 // made: the revoked credential stays revoked for this boot (leaving it usable because flash is
-// full is strictly worse).
+// full is strictly worse). The recency order is read from RecordStore::records_, which no public
+// call lists.
 TEST(EncryptedLifecycle, ACoalescedFlushRejectedByTheProviderKeepsTheRamState) {
     Identity played_identity = Identity::generate().value();
     Identity other_identity = Identity::generate().value();
@@ -3299,8 +3947,8 @@ TEST(EncryptedLifecycle, ACoalescedFlushRejectedByTheProviderKeepsTheRamState) {
     reject_record_saves(persistence);
 
     DispatchTestConnection conn;
-    conn.set_noise_handshake_result(unpairing_record.server_id, PskCategory::LONG_TERM,
-                                    unpairing_record.psk_id);
+    conn.set_noise_handshake_result(id_text(unpairing_record.server_id), PskCategory::LONG_TERM,
+                                    id_text(unpairing_record.psk_id));
     {
         // What note_playback_activity() does when a long-term connection takes playback.
         EXPECT_TRUE(client.record_store_->note_record_played(played_record.psk_id));
@@ -3341,10 +3989,11 @@ TEST(EncryptedLifecycle, UnpairRevokesTheRecordBeforeTheWriteIsFlushed) {
     record.psk.fill(0x3C);
     record.psk_id = psk_id_for(record.psk);
     record.server_id = test_peer_id("unpair-window-server");
-    ASSERT_TRUE(client.record_store_->store_record_superseding(record, {}));
+    ASSERT_TRUE(client.record_store_->store_record_superseding(PairingRecord(record), {}));
 
     DispatchTestConnection conn;
-    conn.set_noise_handshake_result(record.server_id, PskCategory::LONG_TERM, record.psk_id);
+    conn.set_noise_handshake_result(id_text(record.server_id), PskCategory::LONG_TERM,
+                                    id_text(record.psk_id));
     manager.handle_server_unpair(&conn);
     // The re-handshake's lookup, on the protocol task (this thread) right behind the handler.
     const std::optional<ResolvedPsk> resolved =
@@ -3376,11 +4025,12 @@ TEST(EncryptedLifecycle, UnpairOnAnUnpairedSessionChangesNothing) {
     client.set_persistence_provider(&persistence);
     ASSERT_TRUE(client.start());
 
-    // The Sentinel PSK admits an unpaired server (ConnectionTrust::NONE).
+    // The Sentinel PSK admits an unpaired server, whose session is not paired.
     FakeEncryptedServer server(server_url(UNPAIR_SENTINEL_TEST_PORT),
                                std::string(NOISE_SUITE_CHACHAPOLY), sentinel_identity,
                                std::string(SENTINEL_PSK_ID), SENTINEL_PSK);
     pump_until(client, [&] { return client.is_connected(); });
+    EXPECT_FALSE(client.is_paired()) << "the Sentinel session read as paired";
 
     ASSERT_TRUE(server.send_app_json(R"({"type":"server/unpair","payload":{}})"));
     // Must-not-happen window: the drop an acted-on unpair would perform runs on the main loop a
@@ -3407,7 +4057,7 @@ TEST(EncryptedLifecycle, UnpairOnAnUnpairedSessionChangesNothing) {
 //
 // A connection resolves its psk_id and PSK category once, at Noise-handshake completion, and never
 // re-checks them against the RecordStore, so deleting the record alone does not stop a second
-// session holding the same credential: it would keep its LONG_TERM trust, and with it playback,
+// session holding the same credential: it would stay a paired session, and with it keep playback,
 // until it happened to disconnect on its own.
 TEST(EncryptedLifecycle, UnpairDropsEverySessionOnTheRecord) {
     // One paired record, two sessions on it: the admitted one (A) and a nursery entry (B).
@@ -3476,14 +4126,14 @@ public:
     explicit BlockingRecordWriteProvider(SendspinPairingRecord record)
         : records_{std::move(record), make_client_record("server-more-recent")} {}
 
-    std::optional<std::vector<uint8_t>> load_blob(const std::string& key) override {
+    std::optional<size_t> read_blob(std::string_view key, std::span<uint8_t> out) override {
         if (!is_record_key(key)) {
             return std::nullopt;
         }
-        return seeded_record_blob(this->records_, key);
+        return serve_blob(seeded_record_blob(this->records_, key), out);
     }
 
-    bool save_blob(const std::string& key, const uint8_t* /*data*/, size_t /*len*/) override {
+    bool write_blob(std::string_view key, std::span<const uint8_t> /*data*/) override {
         if (!is_record_key(key)) {
             return true;  // Keys other than the record slots must not park the tick.
         }
@@ -3555,8 +4205,12 @@ TEST(EncryptedLifecycle, ASlowRecordWriteDoesNotStallTheProtocolTask) {
                                peer.record.psk_id, peer.psk);
     persistence.wait_until_entered();
 
-    // The provider stays parked until release() below.
+    // The provider stays parked until release() below. Read off the main loop, which only the
+    // any-thread getter supports.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
     const auto info = client.get_server_information();
+#pragma GCC diagnostic pop
     ASSERT_TRUE(info.has_value());
     EXPECT_EQ(info->server_id, peer.server_identity.peer_id());
     client.disconnect(SendspinGoodbyeReason::USER_REQUEST);

@@ -19,6 +19,7 @@
 
 #include "platform/json_arena.h"
 #include "protocol_messages.h"
+#include "test_util.h"
 
 #include <ArduinoJson.h>
 #include <gtest/gtest.h>
@@ -30,6 +31,10 @@
 #include <string>
 
 using namespace sendspin;  // NOLINT(google-build-using-namespace): test-local convenience
+
+// Private access. The tests read SendspinArenaAllocator's base_ and cap_ (in_backing()) and
+// offset_: whether a freed block's bytes, still inside the backing buffer, were wiped and where
+// the bump pointer stands are the claims under test, and nothing public reports either.
 
 namespace {
 
@@ -63,9 +68,8 @@ bool in_backing(const SendspinArenaAllocator& arena, const void* p, size_t len) 
 // Every block the arena's backing buffer gives up is zeroed: a freed block (an interior block's
 // shrunk-away tail with it), the tail a top block's shrinking reallocate() returns to free space
 // and the old copy a moving one leaves behind, including an arena block that moves to the heap.
-// The freed bytes are read back from the arena's backing buffer (base_ and cap_ through
-// -fno-access-control): a freed block's address stays inside that buffer, so the read is of the
-// arena's own memory.
+// The freed bytes are read back from the arena's backing buffer: a freed block's address stays
+// inside that buffer, so the read is of the arena's own memory.
 //
 // Gap: the wipe of a heap fallback block is not observed. Its bytes cannot be read after
 // platform_free() without a use-after-free, so the heap row shows only that the header the wipe
@@ -183,8 +187,7 @@ TEST(JsonArena, FreedArenaBytesAreWiped) {
 // variant pool, and a release that freed the pool before the strings above it (clear() rather
 // than destruction) would strand the pool as well. The arena is sized so both documents fit at
 // once (a host variant pool alone is 4 KB), so a build on top of a live parse would show as the
-// sum rather than spilling to the heap. offset_ is read through -fno-access-control: where the
-// bump pointer stands after the release is the claim under test.
+// sum rather than spilling to the heap.
 TEST(JsonArena, ParsedMessageIsReleasedBeforeItsReplyIsBuilt) {
     constexpr size_t ARENA_BYTES = 16 * 1024;
     // The parse's stranded first key ("type"): a block header and a short string node, against a
@@ -192,7 +195,8 @@ TEST(JsonArena, ParsedMessageIsReleasedBeforeItsReplyIsBuilt) {
     constexpr size_t FIRST_KEY_BOUND = 64;
     const std::string stream_start =
         R"({"type":"stream/start","payload":{"player":{"codec":"flac","sample_rate":48000,)"
-        R"("channels":2,"bit_depth":16,"codec_header":"ZkxhQwAAACIQABAAAAANAAAN"}}})";
+        R"("channels":2,"bit_depth":16,"codec_header":)"
+        R"("ZkxhQ4AAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA"}}})";
     ClientStateMessage state;
     state.available = true;
     state.player = ClientPlayerStateObject{};
@@ -201,13 +205,14 @@ TEST(JsonArena, ParsedMessageIsReleasedBeforeItsReplyIsBuilt) {
     {
         SendspinArenaAllocator alone(ARENA_BYTES);
         ParsedJsonMessage parsed(alone);
-        ASSERT_TRUE(parsed.parse(stream_start.data(), stream_start.size()));
+        ASSERT_EQ(parsed.parse(stream_start.data(), stream_start.size()), JsonParseResult::OBJECT);
         parse_peak = alone.high_water();
     }
     size_t build_peak = 0;
     {
         SendspinArenaAllocator alone(ARENA_BYTES);
-        format_client_state_message(&state, alone);
+        JsonDocument doc = make_json_document(alone);
+        build_client_state_message(&state, doc);
         build_peak = alone.high_water();
     }
     ASSERT_GT(parse_peak, 0U) << "the parse must be in the arena";
@@ -215,17 +220,23 @@ TEST(JsonArena, ParsedMessageIsReleasedBeforeItsReplyIsBuilt) {
 
     SendspinArenaAllocator arena(ARENA_BYTES);
     ParsedJsonMessage parsed(arena);
-    ASSERT_TRUE(parsed.parse(stream_start.data(), stream_start.size()));
+    ASSERT_EQ(parsed.parse(stream_start.data(), stream_start.size()), JsonParseResult::OBJECT);
     StreamStartMessage stream_msg;
-    ASSERT_TRUE(parsed.extract<process_stream_start_message>(&stream_msg));
+    ASSERT_TRUE(parsed.extract([&stream_msg](JsonObject root) {
+        return process_stream_start_message(root, EnumSet<SendspinRole>{SendspinRole::PLAYER},
+                                            &stream_msg);
+    }));
     ASSERT_TRUE(stream_msg.player.has_value());
-    EXPECT_EQ(stream_msg.player->sample_rate.value_or(0), 48000U) << "the fields outlive the release";
+    EXPECT_EQ(stream_msg.player->params.sample_rate.value_or(0), 48000U)
+        << "the fields outlive the release";
 
     const size_t after_release = arena.offset_;
     EXPECT_LE(after_release, FIRST_KEY_BOUND)
         << "the release must leave only the first key stranded, not the variant pool";
 
-    const std::string built = format_client_state_message(&state, arena);
+    JsonDocument reply = make_json_document(arena);
+    build_client_state_message(&state, reply);
+    const std::string built = to_text(reply);
     EXPECT_NE(built.find(R"("type":"client/state")"), std::string::npos);
     EXPECT_EQ(arena.high_water(), std::max(parse_peak, after_release + build_peak))
         << "parse peak " << parse_peak << ", build peak " << build_peak;

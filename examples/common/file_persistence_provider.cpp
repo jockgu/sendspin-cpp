@@ -17,6 +17,7 @@
 #include "sendspin/persistence_codec.h"
 #include <ArduinoJson.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -32,7 +33,12 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>  // MoveFileExA
+#else
 #include <unistd.h>
+#endif
 
 namespace sendspin {
 
@@ -57,6 +63,33 @@ static std::string read_file(const std::string& path) {
     return ss.str();
 }
 
+#ifdef _WIN32
+/// Write content atomically via a temp file then rename.
+///
+/// Windows has no POSIX creation mode, so the temp file inherits its directory's ACL, which under
+/// %USERPROFILE% grants only the user, SYSTEM and Administrators. Its contents are flushed with
+/// _commit() before MoveFileExA() replaces the destination (std::rename() refuses to replace an
+/// existing file on Windows); MOVEFILE_WRITE_THROUGH holds the call until the move is on disk, as
+/// the directory fsync does on POSIX.
+static bool write_file(const std::string& path, const std::string& content) {
+    std::string tmp = path + ".tmp";
+
+    int fd = ::_open(tmp.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+    if (fd < 0) {
+        return false;
+    }
+    const bool written =
+        ::_write(fd, content.data(), static_cast<unsigned int>(content.size())) ==
+            static_cast<int>(content.size()) &&
+        ::_commit(fd) == 0;
+    if (::_close(fd) != 0 || !written) {
+        return false;
+    }
+
+    return ::MoveFileExA(tmp.c_str(), path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+#else
 /// Write content atomically via a temp file then rename.
 ///
 /// This file can hold the device's static private key, long-term PSKs, and the Pairing
@@ -130,6 +163,7 @@ static bool write_file(const std::string& path, const std::string& content) {
     ::close(dfd);
     return dir_synced;
 }
+#endif
 
 /// Parse the file as JSON. Returns an empty object on parse error or if absent.
 static JsonDocument load_doc(const std::string& path) {
@@ -165,6 +199,11 @@ FilePersistenceProvider::FilePersistenceProvider(std::string path) : path_(std::
 
 std::string FilePersistenceProvider::default_path(const std::string& filename) {
     const char* home_dir = getenv("HOME");
+#ifdef _WIN32
+    if (home_dir == nullptr) {
+        home_dir = getenv("USERPROFILE");
+    }
+#endif
     return std::string(home_dir != nullptr ? home_dir : ".") + "/" + filename;
 }
 
@@ -172,23 +211,28 @@ std::string FilePersistenceProvider::default_path(const std::string& filename) {
 // Blob store
 // ============================================================================
 
-std::optional<std::vector<uint8_t>> FilePersistenceProvider::load_blob(const std::string& key) {
+std::optional<size_t> FilePersistenceProvider::read_blob(std::string_view key,
+                                                         std::span<uint8_t> out) {
     JsonDocument doc = load_doc(this->path_);
     if (!doc[key].is<const char*>()) {
         return std::nullopt;
     }
     auto decoded = base64url_decode(doc[key].as<const char*>());
     if (!decoded.has_value()) {
-        std::fprintf(stderr, "[FilePersistenceProvider] bad base64url for key '%s'\n",
-                     key.c_str());
+        std::fprintf(stderr, "[FilePersistenceProvider] bad base64url for key '%.*s'\n",
+                     static_cast<int>(key.size()), key.data());
         return std::nullopt;
     }
-    return decoded;
+    if (decoded->size() > out.size()) {
+        return std::nullopt;
+    }
+    std::copy(decoded->begin(), decoded->end(), out.begin());
+    return decoded->size();
 }
 
-bool FilePersistenceProvider::save_blob(const std::string& key, const uint8_t* data, size_t len) {
+bool FilePersistenceProvider::write_blob(std::string_view key, std::span<const uint8_t> data) {
     JsonDocument doc = load_doc(this->path_);
-    doc[key] = base64url_encode(data, len);
+    doc[key] = base64url_encode(data.data(), data.size());
     return save_doc(this->path_, doc);
 }
 

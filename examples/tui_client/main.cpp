@@ -79,8 +79,10 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -90,16 +92,9 @@ using namespace sendspin;
 static constexpr uint16_t DEFAULT_SENDSPIN_PORT = SendspinClientConfig::DEFAULT_SERVER_PORT;
 static const char* SENDSPIN_PATH = "/sendspin";
 
-// Big-endian helpers for binary visualizer data parsing
-static int64_t now_us() {
-    return std::chrono::duration_cast<std::chrono::microseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
-// Null audio write callback (used when PortAudio is not available)
-static size_t null_audio_write(uint8_t*, size_t length, uint32_t) {
-    return length;
+// Null audio output callback (used when PortAudio is not available)
+static size_t null_audio_output(std::span<const uint8_t> pcm, const AudioFormat&, uint32_t) {
+    return pcm.size();
 }
 
 #ifdef SENDSPIN_HAS_MDNS
@@ -679,31 +674,28 @@ int main(int argc, char* argv[]) {
         TuiPlayerListener(TuiState& s, PlayerRole& p) : state(s), player(p) {}
 #endif
 
-        size_t on_audio_write(uint8_t* data, size_t length, uint32_t timeout_ms) override {
+        // Shows each write's format, which the sink also opens its PortAudio stream in. No write
+        // of a stream follows its on_stream_end(), so the panel clears between streams.
+        size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& format,
+                               uint32_t timeout_ms) override {
+            {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                state.sample_rate = format.sample_rate;
+                state.bit_depth = format.bits_per_sample;
+                state.channels = format.channels;
+            }
 #ifdef TUI_CLIENT_HAS_AUDIO_SINK
-            return sink.write(data, length, timeout_ms);
+            return sink.write(pcm, format, timeout_ms);
 #else
-            return null_audio_write(data, length, timeout_ms);
+            return null_audio_output(pcm, format, timeout_ms);
 #endif
         }
 
         void on_stream_start() override {
-            {
-                std::lock_guard<std::mutex> lock(state.mutex);
-                auto& params = player.get_current_stream_params();
-                state.codec = params.codec;
-                state.sample_rate = params.sample_rate;
-                state.bit_depth = params.bit_depth;
-                state.channels = params.channels;
-                state.streaming = true;
-            }
-#ifdef TUI_CLIENT_HAS_AUDIO_SINK
-            auto& params = player.get_current_stream_params();
-            if (params.sample_rate.has_value() && params.channels.has_value() &&
-                params.bit_depth.has_value()) {
-                sink.configure(*params.sample_rate, *params.channels, *params.bit_depth);
-            }
-#endif
+            const std::optional<PlayerStreamInfo> stream = player.stream_info();
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.codec = stream ? std::optional(stream->codec) : std::nullopt;
+            state.streaming = true;
         }
 
         void on_stream_end() override {
@@ -752,7 +744,7 @@ int main(int argc, char* argv[]) {
         TuiState& state;
         explicit TuiMetadataListener(TuiState& s) : state(s) {}
 
-        void on_metadata(const ServerMetadataStateObject& md) override {
+        void on_track_metadata(const TrackMetadata& md) override {
             std::lock_guard<std::mutex> lock(state.mutex);
             state.title = md.title.value_or("");
             state.artist = md.artist.value_or("");
@@ -765,46 +757,41 @@ int main(int argc, char* argv[]) {
         TuiState& state;
         explicit TuiClientListener(TuiState& s) : state(s) {}
 
-        void on_group_update(const GroupUpdateObject& group) override {
+        void on_group_state(const GroupState& changes) override {
             std::lock_guard<std::mutex> lock(state.mutex);
-            if (group.playback_state.has_value()) {
-                state.playback_state = *group.playback_state;
+            if (changes.playback_state.has_value()) {
+                state.playback_state = *changes.playback_state;
             }
-            if (group.group_name.has_value()) {
-                state.group_name = *group.group_name;
+            if (changes.group_name.has_value()) {
+                state.group_name = *changes.group_name;
             }
         }
 
-        void on_trust_changed(ConnectionTrust trust) override {
-            std::lock_guard<std::mutex> lock(state.mutex);
-            state.trust = trust;
-        }
-
-        void on_pairing_started(const std::string& /*server_id*/) override {
+        void on_pairing_attempt(std::string_view /*server_id*/) override {
             std::lock_guard<std::mutex> lock(state.mutex);
             state.pairing_status = "Pairing...";
         }
 
-        void on_pairing_succeeded(const std::string& /*server_id*/) override {
+        void on_paired(std::string_view /*server_id*/) override {
             std::lock_guard<std::mutex> lock(state.mutex);
             state.pairing_status = "Paired";
         }
 
-        void on_pairing_failed(const std::string& /*server_id*/,
-                               SendspinPairAbortReason /*reason*/) override {
+        void on_pairing_aborted(std::string_view /*server_id*/,
+                                SendspinPairAbortReason /*reason*/) override {
             std::lock_guard<std::mutex> lock(state.mutex);
             state.pairing_status = "Pairing failed";
         }
 
-        void on_display_pairing_code(const std::string& code,
-                                     SendspinPairingCodeFormat format) override {
+        void on_pairing_code(std::string_view code, SendspinPairingCodeFormat format) override {
             std::lock_guard<std::mutex> lock(state.mutex);
             // Only digits are offered above, so a code that arrives is six digits; pairing.md
             // "Pairing Code Presentation" asks for the 3-3 grouping shown here, which is
             // presentation only and never part of what the operator types.
-            state.pairing_status = format == SendspinPairingCodeFormat::DIGITS
-                                       ? "Code " + code.substr(0, 3) + "-" + code.substr(3)
-                                       : "Token " + code;
+            state.pairing_status =
+                format == SendspinPairingCodeFormat::DIGITS
+                    ? "Code " + std::string(code.substr(0, 3)) + "-" + std::string(code.substr(3))
+                    : "Token " + std::string(code);
         }
 
         void on_clear_pairing_code() override {
@@ -877,13 +864,9 @@ int main(int argc, char* argv[]) {
         TuiState& state;
         explicit TuiVisualizerListener(TuiState& s) : state(s) {}
 
-        void on_visualizer_stream_start(const ServerVisualizerStreamObject& vis_stream) override {
+        void on_visualizer_stream_started(const VisualizerStream& /*stream*/) override {
             std::lock_guard<std::mutex> lock(state.mutex);
             state.visualizer_active = true;
-            if (vis_stream.spectrum.has_value()) {
-                state.vis_spectrum.resize(vis_stream.spectrum->n_disp_bins, 0);
-                state.vis_display_spectrum.resize(vis_stream.spectrum->n_disp_bins, 0.0f);
-            }
             state.vis_display_loudness = 0.0f;
         }
 
@@ -921,22 +904,23 @@ int main(int argc, char* argv[]) {
             state.vis_peak_freq = frequency_hz;
         }
 
-        void on_spectrum(int64_t /*client_timestamp*/,
-                         const std::vector<uint16_t>& bins) override {
+        // Each frame carries its stream's bin count; the render loop sizes the display to it.
+        void on_spectrum_bins(int64_t /*client_timestamp*/, std::span<const uint16_t> bins,
+                              const VisualizerSpectrumConfig& /*config*/) override {
             std::lock_guard<std::mutex> lock(state.mutex);
-            state.vis_spectrum = bins;
+            state.vis_spectrum.assign(bins.begin(), bins.end());
         }
 
         void on_beat(int64_t /*client_timestamp*/, bool /*downbeat*/) override {
             std::lock_guard<std::mutex> lock(state.mutex);
-            int64_t current_us = now_us();
+            int64_t current_us = SendspinClient::now_us();
             state.vis_beat = true;
             state.vis_beat_expire_us = current_us + 100000;  // 100ms flash
         }
 
         void on_peak(int64_t /*client_timestamp*/, uint8_t /*strength*/) override {
             std::lock_guard<std::mutex> lock(state.mutex);
-            int64_t current_us = now_us();
+            int64_t current_us = SendspinClient::now_us();
             state.vis_peak = true;
             state.vis_peak_expire_us = current_us + 100000;  // 100ms flash
         }
@@ -1016,9 +1000,9 @@ int main(int argc, char* argv[]) {
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         state.client_id = client.client_id();
-        auto token = client.pairing_token();
+        const auto token = client.client_pairing_token();
         if (token.has_value()) {
-            state.pairing_token = std::move(*token);
+            state.pairing_token.assign(token->data(), token->size());
         }
     }
 
@@ -1054,7 +1038,7 @@ int main(int argc, char* argv[]) {
                 state.connected_port = DEFAULT_SENDSPIN_PORT;
             }
         }
-        client.connect_to(connect_url);
+        client.connect_to(std::move(connect_url));
     }
 
     // Create FTXUI screen and component
@@ -1080,7 +1064,7 @@ int main(int argc, char* argv[]) {
 
             // Smooth visualizer display values every tick (10ms), only when visible
             if (vis_showing) {
-                int64_t current_us = now_us();
+                int64_t current_us = SendspinClient::now_us();
                 std::lock_guard<std::mutex> lock(state.mutex);
 
                 // Smooth decay: display values chase target values each tick.
@@ -1140,7 +1124,7 @@ int main(int argc, char* argv[]) {
             if (++tick % 25 == 0) {  // every 250ms
                 // Snapshot previous state to detect changes
                 uint32_t prev_progress, prev_duration;
-                bool prev_connected;
+                bool prev_connected, prev_paired;
                 uint8_t prev_group_vol, prev_player_vol;
                 bool prev_group_muted, prev_player_muted;
                 std::string prev_group_name;
@@ -1149,6 +1133,7 @@ int main(int argc, char* argv[]) {
                     prev_progress = state.track_progress_ms;
                     prev_duration = state.track_duration_ms;
                     prev_connected = state.connected;
+                    prev_paired = state.paired;
                     prev_group_vol = state.group_volume;
                     prev_player_vol = state.player_volume;
                     prev_group_muted = state.group_muted;
@@ -1186,6 +1171,7 @@ int main(int argc, char* argv[]) {
                         changed = (state.track_progress_ms != prev_progress ||
                                    state.track_duration_ms != prev_duration ||
                                    state.connected != prev_connected ||
+                                   state.paired != prev_paired ||
                                    state.group_volume != prev_group_vol ||
                                    state.player_volume != prev_player_vol ||
                                    state.group_muted != prev_group_muted ||

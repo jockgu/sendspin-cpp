@@ -17,6 +17,8 @@
 // malformed-input handling) where a bug is silent rather than a crash, plus a hand-rolled int64
 // formatter that we can check against snprintf as a free correctness oracle.
 
+#include "application_role.h"
+#include "log_capture.h"
 #include "platform/base64.h"
 #include "protocol_messages.h"
 #include "sendspin/color_role.h"
@@ -37,6 +39,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -53,6 +56,46 @@ bool parse(const std::string& json, JsonDocument& doc, JsonObject& root) {
     root = doc.as<JsonObject>();
     return true;
 }
+
+// Every stream/start section, as a connection that owns all three stream roles takes them.
+const EnumSet<SendspinRole> STREAM_START_ROLES{SendspinRole::PLAYER, SendspinRole::ARTWORK,
+                                               SendspinRole::VISUALIZER};
+
+const EnumSet<MetadataField> ALL_METADATA_FIELDS{
+    MetadataField::TITLE, MetadataField::ARTIST, MetadataField::ALBUM_ARTIST, MetadataField::ALBUM,
+    MetadataField::ARTWORK_URL};
+
+// A metadata state parsed for the fields it keeps, its text read back from the document it views.
+struct ParsedMetadata {
+    explicit ParsedMetadata(EnumSet<MetadataField> kept = ALL_METADATA_FIELDS) : kept(kept) {}
+
+    // Parses `root`'s metadata object into this state.
+    MetadataStateOutcome parse(JsonObject root) {
+        return process_server_state_metadata(root, this->kept, &this->view);
+    }
+
+    // The text the state holds for `field`.
+    std::optional<std::string> text(MetadataField field) const {
+        const auto i = static_cast<size_t>(field);
+        if (!this->view.payload.text_sizes[i].has_value()) {
+            return std::nullopt;
+        }
+        return std::string(this->view.text[i], *this->view.payload.text_sizes[i]);
+    }
+
+    // Holds `text` for `field`, as an earlier parse would have left it.
+    void hold(MetadataField field, const std::string& text) {
+        const auto i = static_cast<size_t>(field);
+        this->held[i] = text;
+        this->view.text[i] = this->held[i].data();
+        this->view.payload.text_sizes[i] = static_cast<uint16_t>(text.size());
+    }
+
+    EnumSet<MetadataField> kept;
+    MetadataStateView view;
+    std::array<std::string, METADATA_FIELD_COUNT> held;
+    MetadataStatePayload& payload{view.payload};
+};
 
 }  // namespace
 
@@ -140,10 +183,9 @@ TEST(Protocol, EnumWireStringsRoundTrip) {
                },
                pair_abort_reason_from_string, "not_a_reason");
 
-    // Roles are read back from server/activate's active_roles through active_role_mask().
-    {
-        SCOPED_TRACE("SendspinRole");
-        const std::array roles{
+    round_trip(
+        "SendspinRole",
+        std::array{
             std::pair{SendspinRole::PLAYER, "player@v1"},
             std::pair{SendspinRole::CONTROLLER, "controller@v1"},
             std::pair{SendspinRole::METADATA, "metadata@v1"},
@@ -151,14 +193,8 @@ TEST(Protocol, EnumWireStringsRoundTrip) {
             std::pair{SendspinRole::VISUALIZER, "visualizer@v1"},
             std::pair{SendspinRole::COLOR, "color@v1"},
             std::pair{SendspinRole::SOURCE, "source@v1"},
-        };
-        for (const auto& [role, wire] : roles) {
-            SCOPED_TRACE(wire);
-            EXPECT_STREQ(to_cstr(role), wire);
-            EXPECT_EQ(active_role_mask({wire}), role_mask_bit(role));
-        }
-        EXPECT_EQ(active_role_mask({"source@v2"}), 0U);
-    }
+        },
+        role_from_string, "source@v2");
 
     emitted_as("SourceSignal", std::array{
                                    std::pair{SourceSignal::PRESENT, "present"},
@@ -196,6 +232,10 @@ TEST(Protocol, DetermineMessageType) {
     EXPECT_EQ(determine_message_type(root), SendspinServerToClientMessageType::UNKNOWN);
 
     ASSERT_TRUE(parse(R"({})", doc, root));  // missing type field
+    EXPECT_EQ(determine_message_type(root), SendspinServerToClientMessageType::UNKNOWN);
+
+    // The whole type is compared, so an escaped NUL does not cut it short to a known one.
+    ASSERT_TRUE(parse(R"({"type":"server/hello\u0000x"})", doc, root));
     EXPECT_EQ(determine_message_type(root), SendspinServerToClientMessageType::UNKNOWN);
 }
 
@@ -281,42 +321,154 @@ TEST(Protocol, MetadataObjectIsParsedIntoState) {
                       R"("playback_speed":1000}}}})",
                       doc, root));
 
-    ServerMetadataStateObject metadata;
-    ASSERT_TRUE(process_server_state_metadata(root, &metadata));
+    ParsedMetadata metadata;
+    ASSERT_EQ(metadata.parse(root), MetadataStateOutcome::PARSED);
 
-    EXPECT_EQ(metadata.timestamp, 123);
-    ASSERT_TRUE(metadata.title.has_value());
-    EXPECT_EQ(metadata.title.value(), "Song");
-    ASSERT_TRUE(metadata.artist.has_value());
-    EXPECT_EQ(metadata.artist.value(), "Band");
-    EXPECT_EQ(metadata.year.value_or(0), 1999);
-    EXPECT_EQ(metadata.track.value_or(0), 4);
-    ASSERT_TRUE(metadata.progress.has_value());
-    EXPECT_EQ(metadata.progress->track_progress, 1000u);
-    EXPECT_EQ(metadata.progress->track_duration, 240000u);
-    EXPECT_EQ(metadata.progress->playback_speed, 1000u);
+    EXPECT_EQ(metadata.payload.timestamp, 123);
+    EXPECT_EQ(metadata.text(MetadataField::TITLE), "Song");
+    EXPECT_EQ(metadata.text(MetadataField::ARTIST), "Band");
+    EXPECT_EQ(metadata.payload.year.value_or(0), 1999);
+    EXPECT_EQ(metadata.payload.track.value_or(0), 4);
+    ASSERT_TRUE(metadata.payload.progress.has_value());
+    EXPECT_EQ(metadata.payload.progress->track_progress, 1000u);
+    EXPECT_EQ(metadata.payload.progress->track_duration, 240000u);
+    EXPECT_EQ(metadata.payload.progress->playback_speed, 1000u);
 }
 
 // A field the object omits has no value, whatever the target struct held before.
 TEST(Protocol, MetadataObjectReplacesEveryFieldItOmits) {
-    ServerMetadataStateObject metadata;
-    metadata.title = "Old title";
-    metadata.artist = "Old artist";
-    metadata.progress = MetadataProgressObject{5000, 240000, 1000};
+    ParsedMetadata metadata;
+    metadata.hold(MetadataField::TITLE, "Old title");
+    metadata.hold(MetadataField::ARTIST, "Old artist");
+    metadata.payload.progress = MetadataProgressObject{5000, 240000, 1000};
 
     JsonDocument doc;
     JsonObject root;
     ASSERT_TRUE(parse(R"({"type":"server/state","payload":{"metadata":)"
                       R"({"timestamp":200,"artist":"New artist"}}})",
                       doc, root));
-    ASSERT_TRUE(process_server_state_metadata(root, &metadata));
+    ASSERT_EQ(metadata.parse(root), MetadataStateOutcome::PARSED);
 
-    EXPECT_EQ(metadata.timestamp, 200);
-    ASSERT_TRUE(metadata.artist.has_value());
-    EXPECT_EQ(metadata.artist.value(), "New artist");
-    EXPECT_FALSE(metadata.title.has_value());
+    EXPECT_EQ(metadata.payload.timestamp, 200);
+    EXPECT_EQ(metadata.text(MetadataField::ARTIST), "New artist");
+    EXPECT_EQ(metadata.text(MetadataField::TITLE), std::nullopt);
     // roles/metadata/v1.md "server/state metadata object": omitting progress clears the position.
-    EXPECT_FALSE(metadata.progress.has_value());
+    EXPECT_FALSE(metadata.payload.progress.has_value());
+}
+
+// roles/metadata/v1.md "server/state metadata object": each text field is at most 255 bytes in
+// UTF-8, artwork_url 2048. While not strict, a longer one is cut to its cap at a character
+// boundary, so a character straddling the cap is dropped whole; while strict it is a protocol
+// error (messaging.md "Out-of-range values"). A value that is not a string is no value in either
+// mode. Every row runs at both caps.
+TEST(Protocol, MetadataTextIsKeptCutOrRejected) {
+    struct Row {
+        const char* what;
+        // The value as JSON, built from the cap: `fill` ASCII bytes followed by `tail`, quoted,
+        // or `json` as is when set
+        int fill_from_cap;
+        const char* tail;
+        const char* json;
+        MetadataTextOutcome lenient;
+        int kept_from_cap;  // Bytes kept while not strict, relative to the cap
+        MetadataTextOutcome strict;
+    };
+    const Row rows[] = {
+        {"Control: at the cap", 0, "", nullptr, MetadataTextOutcome::KEPT, 0,
+         MetadataTextOutcome::KEPT},
+        {"Control: a 2-byte character ending at the cap", -2, "\xC3\xA9", nullptr,
+         MetadataTextOutcome::KEPT, 0, MetadataTextOutcome::KEPT},
+        {"one byte over", 1, "", nullptr, MetadataTextOutcome::CUT, 0,
+         MetadataTextOutcome::REJECTED},
+        {"a 2-byte character straddling the cap", -1, "\xC3\xA9", nullptr,
+         MetadataTextOutcome::CUT, -1, MetadataTextOutcome::REJECTED},
+        {"a 3-byte character straddling the cap", -2, "\xE2\x82\xAC", nullptr,
+         MetadataTextOutcome::CUT, -2, MetadataTextOutcome::REJECTED},
+        {"a 4-byte character straddling the cap", -1, "\xF0\x9F\x98\x80", nullptr,
+         MetadataTextOutcome::CUT, -1, MetadataTextOutcome::REJECTED},
+        {"null", 0, "", "null", MetadataTextOutcome::ABSENT, 0, MetadataTextOutcome::ABSENT},
+        {"a number", 0, "", "7", MetadataTextOutcome::ABSENT, 0, MetadataTextOutcome::ABSENT},
+    };
+    for (const size_t cap : {MAX_METADATA_TEXT_BYTES, MAX_METADATA_URL_BYTES}) {
+        for (const Row& row : rows) {
+            SCOPED_TRACE(std::string(row.what) + " at " + std::to_string(cap));
+            const std::string sent =
+                std::string(cap + row.fill_from_cap, 'a') + std::string(row.tail);
+            const std::string value =
+                row.json != nullptr ? std::string(row.json) : R"(")" + sent + R"(")";
+            JsonDocument doc;
+            JsonObject root;
+            ASSERT_TRUE(parse(R"({"field":)" + value + "}", doc, root));
+
+            std::string_view lenient_text;
+            ASSERT_EQ(metadata_text_from_wire(root["field"], "field", cap, false, &lenient_text),
+                      row.lenient);
+            if (row.lenient != MetadataTextOutcome::ABSENT) {
+                EXPECT_EQ(lenient_text, sent.substr(0, cap + row.kept_from_cap));
+            }
+
+            std::string_view strict_text;
+            ASSERT_EQ(metadata_text_from_wire(root["field"], "field", cap, true, &strict_text),
+                      row.strict);
+            if (row.strict == MetadataTextOutcome::KEPT) {
+                EXPECT_EQ(strict_text, sent);
+            }
+        }
+    }
+}
+
+// MetadataRoleConfig: a field the role does not keep is dropped as it is parsed, so the
+// state carries no value for it and its text is never viewed, while every kept field is. An
+// unkept field over its cap still reports the cut, since the cap holds whether or not the client
+// keeps it; a kept one is cut in place.
+TEST(Protocol, MetadataFieldsNotKeptAreDropped) {
+    struct Row {
+        const char* what;
+        EnumSet<MetadataField> kept;
+        std::string title;
+        MetadataStateOutcome outcome;
+    };
+    const std::string long_title(MAX_METADATA_TEXT_BYTES + 1, 't');
+    const Row rows[] = {
+        {"Control: every field kept", ALL_METADATA_FIELDS, "Song", MetadataStateOutcome::PARSED},
+        {"title and artwork_url kept", {MetadataField::TITLE, MetadataField::ARTWORK_URL}, "Song",
+         MetadataStateOutcome::PARSED},
+        {"no field kept", {}, "Song", MetadataStateOutcome::PARSED},
+        {"a kept title over its cap", ALL_METADATA_FIELDS, long_title, MetadataStateOutcome::CUT},
+        {"an unkept title over its cap", {MetadataField::ARTIST}, long_title,
+         MetadataStateOutcome::CUT},
+    };
+    const std::pair<MetadataField, std::string> sent[] = {
+        {MetadataField::ARTIST, "Band"},
+        {MetadataField::ALBUM_ARTIST, "Various"},
+        {MetadataField::ALBUM, "Record"},
+        {MetadataField::ARTWORK_URL, "http://example.com/art.jpg"},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.what);
+        std::string json = R"({"type":"server/state","payload":{"metadata":{"timestamp":1,)";
+        json += R"("title":")" + row.title + R"(")";
+        for (const auto& [field, text] : sent) {
+            json += std::string(R"(,")") + to_cstr(field) + R"(":")" + text + R"(")";
+        }
+        json += "}}}";
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(json, doc, root));
+
+        ParsedMetadata metadata(row.kept);
+        ASSERT_EQ(metadata.parse(root), row.outcome);
+        const auto expected = [&row](MetadataField field, const std::string& text) {
+            return row.kept.contains(field)
+                       ? std::optional<std::string>(text.substr(0, metadata_field_cap(field)))
+                       : std::nullopt;
+        };
+        EXPECT_EQ(metadata.text(MetadataField::TITLE), expected(MetadataField::TITLE, row.title));
+        for (const auto& [field, text] : sent) {
+            SCOPED_TRACE(to_cstr(field));
+            EXPECT_EQ(metadata.text(field), expected(field, text));
+        }
+    }
 }
 
 // roles/metadata/v1.md and roles/color/v1.md "server/state ... object": timestamp is a required
@@ -344,11 +496,11 @@ TEST(Protocol, StateObjectTimestampMustBeAnInteger) {
         ASSERT_TRUE(parse(std::string(R"({"type":"server/state","payload":{"metadata":{)") +
                               row.timestamp_field + R"("title":"New"}}})",
                           doc, root));
-        ServerMetadataStateObject metadata;
-        metadata.title = "Kept";
-        EXPECT_EQ(process_server_state_metadata(root, &metadata), row.accepted);
-        ASSERT_TRUE(metadata.title.has_value());
-        EXPECT_EQ(metadata.title.value(), row.accepted ? "New" : "Kept");
+        ParsedMetadata metadata;
+        metadata.hold(MetadataField::TITLE, "Kept");
+        EXPECT_EQ(metadata.parse(root), row.accepted ? MetadataStateOutcome::PARSED
+                                                     : MetadataStateOutcome::IGNORED);
+        EXPECT_EQ(metadata.text(MetadataField::TITLE), row.accepted ? "New" : "Kept");
 
         ASSERT_TRUE(parse(std::string(R"({"type":"server/state","payload":{"color":{)") +
                               row.timestamp_field + R"("primary":[10,20,30]}}})",
@@ -492,36 +644,115 @@ TEST(Protocol, PlayerCommandUnknownOrAbsentCommandRejectsTheObject) {
     EXPECT_EQ(valid->volume.value_or(0), 50);
 }
 
-// A malformed required scalar in stream/start (channels out of range) is dropped, leaving the player
-// object incomplete, so the whole message is rejected instead of being accepted with a bogus value.
+// A required scalar in stream/start that is out of range (a channel count past uint8_t, or zero,
+// which is no rate, channel count or depth) is dropped, leaving the player object incomplete, so
+// the whole message is rejected instead of being accepted with a bogus value.
 TEST(Protocol, StreamStartRejectsOutOfRangeRequiredScalar) {
-    JsonDocument doc;
-    JsonObject root;
-    ASSERT_TRUE(parse(R"({"type":"stream/start","payload":{"player":{"codec":"pcm",)"
-                      R"("sample_rate":44100,"channels":300,"bit_depth":16}}}})",
-                      doc, root));
-    StreamStartMessage msg;
-    EXPECT_FALSE(process_stream_start_message(root, &msg));
-    // The rejected section is reset, so the codec, sample rate and bit depth that did parse do
-    // not survive into the caller's message beside the dropped channel count.
-    EXPECT_FALSE(msg.player.has_value());
+    struct Row {
+        const char* name;
+        const char* sample_rate;
+        const char* channels;
+        const char* bit_depth;
+        bool accepted;
+    };
+    const Row rows[] = {
+        {"Control: in range", "44100", "2", "16", true},
+        {"channels past uint8_t", "44100", "300", "16", false},
+        {"zero channels", "44100", "0", "16", false},
+        {"zero sample rate", "0", "2", "16", false},
+        {"zero bit depth", "44100", "2", "0", false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        const std::string json = std::string(R"({"type":"stream/start","payload":{"player":{)") +
+                                 R"("codec":"pcm","sample_rate":)" + row.sample_rate +
+                                 R"(,"channels":)" + row.channels + R"(,"bit_depth":)" +
+                                 row.bit_depth + "}}}";
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(json.c_str(), doc, root));
+        StreamStartMessage msg;
+        EXPECT_EQ(process_stream_start_message(root, STREAM_START_ROLES, &msg), row.accepted);
+        // A rejected section is reset, so the fields that did parse do not survive into the
+        // caller's message beside the dropped one.
+        EXPECT_EQ(msg.player.has_value(), row.accepted);
+    }
 
-    // Control: the same message with an in-range channel count is accepted.
-    JsonDocument doc_ok;
-    JsonObject root_ok;
-    ASSERT_TRUE(parse(R"({"type":"stream/start","payload":{"player":{"codec":"pcm",)"
-                      R"("sample_rate":44100,"channels":2,"bit_depth":16}}}})",
-                      doc_ok, root_ok));
-    StreamStartMessage ok;
-    EXPECT_TRUE(process_stream_start_message(root_ok, &ok));
-    ASSERT_TRUE(ok.player.has_value());
-    ASSERT_TRUE(ok.player->channels.has_value());
-    EXPECT_EQ(ok.player->channels.value(), 2);
+    // Control: opus ignores the depth (roles/player/v1.md "stream/start player object"), so a zero
+    // one passes.
+    JsonDocument opus_doc;
+    JsonObject opus_root;
+    ASSERT_TRUE(parse(R"({"type":"stream/start","payload":{"player":{"codec":"opus",)"
+                      R"("sample_rate":48000,"channels":2,"bit_depth":0}}})",
+                      opus_doc, opus_root));
+    StreamStartMessage opus_msg;
+    EXPECT_TRUE(process_stream_start_message(opus_root, STREAM_START_ROLES, &opus_msg));
+}
+
+// roles/player/v1.md "Codec framing": a FLAC codec_header is required and carries the fLaC marker
+// followed by the STREAMINFO block, in standard Base64, so the parse accepts exactly that
+// (with STREAMINFO marked as the last metadata block) and decodes it. pcm carries none, and a
+// header beside it is not read.
+TEST(Protocol, StreamStartFlacCodecHeaderMustBeMarkerAndStreamInfo) {
+    // What the control row's header decodes to: fLaC, a last STREAMINFO block header of length
+    // 34, and a 48 kHz stereo 16-bit STREAMINFO.
+    constexpr FlacCodecHeader DECODED = {'f',  'L',  'a',  'C',  0x80, 0x00, 0x00, 0x22, 0x10,
+                                         0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                         0x0b, 0xb8, 0x02, 0xf0};
+    struct Row {
+        const char* name;
+        const char* codec;
+        const char* header;  // The codec_header member, or nullptr to omit it
+        bool accepted;
+    };
+    const Row rows[] = {
+        {"Control: the marker and a last STREAMINFO", "flac",
+         R"("ZkxhQ4AAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", true},
+        {"no header", "flac", nullptr, false},
+        {"bad Base64", "flac", R"("ZkxhQ4AAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAA*")", false},
+        {"a space in place of a character", "flac",
+         R"("ZkxhQ4AAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAA ")", false},
+        {"an extra padding character", "flac",
+         R"("ZkxhQ4AAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA=")", false},
+        {"the marker misspelled", "flac",
+         R"("ZkxBQ4AAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", false},
+        {"STREAMINFO not marked last", "flac",
+         R"("ZkxhQwAAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", false},
+        {"a block type other than STREAMINFO", "flac",
+         R"("ZkxhQ4EAACIQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", false},
+        {"a block length other than 34", "flac",
+         R"("ZkxhQ4AAACEQABAAAAAAAAAAC7gC8AAAAAAAAAAAAAAAAAAAAAAAAAAA")", false},
+        {"pcm without a header", "pcm", nullptr, true},
+        {"pcm beside a header it does not read", "pcm", R"("not base64")", true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        std::string player = std::string(R"({"codec":")") + row.codec +
+                             R"(","sample_rate":48000,"channels":2,"bit_depth":16)";
+        if (row.header != nullptr) {
+            player += std::string(R"(,"codec_header":)") + row.header;
+        }
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(R"({"type":"stream/start","payload":{"player":)" + player + "}}}", doc,
+                          root));
+        StreamStartMessage msg;
+        EXPECT_EQ(process_stream_start_message(root, STREAM_START_ROLES, &msg), row.accepted);
+        ASSERT_EQ(msg.player.has_value(), row.accepted);
+        if (row.accepted) {
+            const bool flac = std::string_view(row.codec) == "flac";
+            ASSERT_EQ(msg.player->flac_header.has_value(), flac);
+            if (flac) {
+                EXPECT_EQ(*msg.player->flac_header, DECODED);
+            }
+        }
+    }
 }
 
 // A stream/start carrying a malformed section is rejected whole, so a well-formed section beside
-// it does not start a stream of its own: the client's caller breaks on the false return and
-// applies nothing. Without that rule a server could start half the stream it asked for.
+// it does not start a stream of its own: the client's caller applies nothing and ends the streams
+// of the roles the message carried (rejected_roles). Without that rule a server could start half
+// the stream it asked for.
 TEST(Protocol, StreamStartWithAMalformedPlayerDropsAValidArtworkSection) {
     JsonDocument doc;
     JsonObject root;
@@ -531,10 +762,14 @@ TEST(Protocol, StreamStartWithAMalformedPlayerDropsAValidArtworkSection) {
                       R"("width":100,"height":100}]}}})",
                       doc, root));
     StreamStartMessage msg;
-    EXPECT_FALSE(process_stream_start_message(root, &msg));
+    EXPECT_FALSE(process_stream_start_message(root, STREAM_START_ROLES, &msg));
     EXPECT_FALSE(msg.player.has_value());
     EXPECT_FALSE(msg.artwork.has_value())
         << "the artwork section survived a message the parser rejected";
+    EXPECT_TRUE(msg.rejected_roles.contains(SendspinRole::PLAYER));
+    EXPECT_TRUE(msg.rejected_roles.contains(SendspinRole::ARTWORK));
+    // Control: a role whose section the message did not carry keeps its stream.
+    EXPECT_FALSE(msg.rejected_roles.contains(SendspinRole::VISUALIZER));
 
     // Control: the same artwork section alone is accepted and carried through.
     JsonDocument doc_ok;
@@ -543,10 +778,43 @@ TEST(Protocol, StreamStartWithAMalformedPlayerDropsAValidArtworkSection) {
                       R"([{"source":"album","format":"jpeg","width":100,"height":100}]}}})",
                       doc_ok, root_ok));
     StreamStartMessage ok;
-    EXPECT_TRUE(process_stream_start_message(root_ok, &ok));
+    EXPECT_TRUE(process_stream_start_message(root_ok, STREAM_START_ROLES, &ok));
     ASSERT_TRUE(ok.artwork.has_value());
     ASSERT_TRUE(ok.artwork->channels.has_value());
     EXPECT_EQ(ok.artwork->channels->size(), 1u);
+}
+
+// As with server/state, only the sections of the roles the parser is given are parsed, so a section
+// no role takes is not validated either: the malformed player section that rejects the message for
+// a connection owning the player is skipped for one owning only artwork.
+TEST(Protocol, StreamStartParsesOnlyTheTakenSections) {
+    struct Row {
+        const char* name;
+        EnumSet<SendspinRole> roles;
+        bool accepted;
+        bool has_artwork;
+    };
+    const Row rows[] = {
+        {"Control: the player section is taken, so its malformed channels reject the message",
+         STREAM_START_ROLES, false, false},
+        {"the player section is skipped and the artwork section taken",
+         EnumSet<SendspinRole>{SendspinRole::ARTWORK}, true, true},
+        {"no section is taken", EnumSet<SendspinRole>{}, true, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(R"({"type":"stream/start","payload":{"player":{"codec":"pcm",)"
+                          R"("sample_rate":44100,"channels":300,"bit_depth":16},)"
+                          R"("artwork":{"channels":[{"source":"album","format":"jpeg",)"
+                          R"("width":100,"height":100}]}}})",
+                          doc, root));
+        StreamStartMessage msg;
+        EXPECT_EQ(process_stream_start_message(root, row.roles, &msg), row.accepted);
+        EXPECT_FALSE(msg.player.has_value());
+        EXPECT_EQ(msg.artwork.has_value(), row.has_artwork);
+    }
 }
 
 // Spec "stream/start artwork object": format, width and height are required unless source is
@@ -572,12 +840,148 @@ TEST(Protocol, StreamStartArtworkFieldsRequiredUnlessSourceNone) {
                            c.channels + "}}}";
         ASSERT_TRUE(parse(json.c_str(), doc, root));
         StreamStartMessage msg;
-        EXPECT_EQ(process_stream_start_message(root, &msg), c.accepted) << c.channels;
+        EXPECT_EQ(process_stream_start_message(root, STREAM_START_ROLES, &msg), c.accepted)
+            << c.channels;
         EXPECT_EQ(msg.artwork.has_value(), c.accepted) << c.channels;
         if (c.accepted) {
             ASSERT_EQ(msg.artwork->channels->size(), 2u);
             EXPECT_EQ((*msg.artwork->channels)[0].source, SendspinImageSource::NONE);
             EXPECT_FALSE((*msg.artwork->channels)[0].format.has_value());
+        }
+    }
+}
+
+// roles/artwork/v1.md "stream/start artwork object": the channels array is never longer than 4,
+// the slots a binary message can address, so a longer one rejects the message.
+TEST(Protocol, StreamStartArtworkChannelsAtMostFour) {
+    const std::string channel = R"({"source":"none"})";
+    for (const size_t count : {size_t{4}, size_t{5}}) {
+        SCOPED_TRACE(count);
+        std::string channels = "[";
+        for (size_t i = 0; i < count; ++i) {
+            channels += (i == 0 ? "" : ",") + channel;
+        }
+        channels += "]";
+        JsonDocument doc;
+        JsonObject root;
+        const std::string json =
+            R"({"type":"stream/start","payload":{"artwork":{"channels":)" + channels + "}}}";
+        ASSERT_TRUE(parse(json.c_str(), doc, root));
+        StreamStartMessage msg;
+        // Control: four channels, every slot, are accepted.
+        const bool accepted = count <= 4;
+        EXPECT_EQ(process_stream_start_message(root, STREAM_START_ROLES, &msg), accepted);
+        if (accepted) {
+            ASSERT_TRUE(msg.artwork.has_value());
+            EXPECT_EQ(msg.artwork->channels->size(), count);
+        }
+    }
+}
+
+// roles/artwork/v1.md "stream/start artwork object": the channels array is required, so an artwork
+// object without one rejects the whole message and the valid player section beside it does not
+// start a stream.
+TEST(Protocol, StreamStartRejectsAnArtworkSectionWithoutChannels) {
+    struct Row {
+        const char* name;
+        const char* artwork;
+        bool accepted;
+    };
+    const Row rows[] = {
+        {"Control: a channels array", R"({"channels":[{"source":"none"}]})", true},
+        {"no channels", R"({})", false},
+        {"channels that is not an array", R"({"channels":5})", false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(std::string(R"({"type":"stream/start","payload":{)"
+                                      R"("player":{"codec":"pcm","sample_rate":48000,)"
+                                      R"("channels":2,"bit_depth":16},"artwork":)") +
+                              row.artwork + "}}",
+                          doc, root));
+        StreamStartMessage msg;
+        EXPECT_EQ(process_stream_start_message(root, STREAM_START_ROLES, &msg), row.accepted);
+        EXPECT_EQ(msg.player.has_value(), row.accepted)
+            << "the player section survived a message the parser rejected";
+        EXPECT_EQ(msg.artwork.has_value(), row.accepted);
+    }
+}
+
+// messaging.md "stream/end" and "stream/clear": `roles` names the unversioned stream roles; an
+// omitted list applies to every role, and an entry that names none of them is ignored. A `roles`
+// that is present but not an array is malformed and rejects the message.
+TEST(Protocol, StreamEndAndClearRolesParse) {
+    struct Row {
+        const char* payload;
+        bool accepted;
+        std::optional<EnumSet<SendspinRole>> expected;
+    };
+    const Row rows[] = {
+        {R"({})", true, std::nullopt},
+        {R"({"roles":null})", true, std::nullopt},
+        {R"({"roles":["player"]})", true, EnumSet<SendspinRole>{SendspinRole::PLAYER}},
+        {R"({"roles":["artwork","visualizer"]})", true,
+         EnumSet<SendspinRole>{SendspinRole::ARTWORK, SendspinRole::VISUALIZER}},
+        {R"({"roles":["player@v1","controller",7]})", true, EnumSet<SendspinRole>{}},
+        {R"({"roles":"player"})", false, std::nullopt},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.payload);
+        for (const char* type : {"stream/end", "stream/clear"}) {
+            SCOPED_TRACE(type);
+            JsonDocument doc;
+            JsonObject root;
+            const std::string json =
+                std::string(R"({"type":")") + type + R"(","payload":)" + row.payload + "}";
+            ASSERT_TRUE(parse(json.c_str(), doc, root));
+            StreamRoles roles;
+            bool accepted = false;
+            if (std::string_view(type) == "stream/end") {
+                StreamEndMessage msg;
+                accepted = process_stream_end_message(root, &msg);
+                roles = msg.roles;
+            } else {
+                StreamClearMessage msg;
+                accepted = process_stream_clear_message(root, &msg);
+                roles = msg.roles;
+            }
+            EXPECT_EQ(accepted, row.accepted);
+            if (row.accepted) {
+                EXPECT_EQ(roles, row.expected);
+            }
+        }
+    }
+}
+
+// messaging.md "stream/clear": `from_timestamp` is an optional signed server clock time; one that
+// is present but not an integer is malformed and rejects the message.
+TEST(Protocol, StreamClearFromTimestampParse) {
+    struct Row {
+        const char* payload;
+        bool accepted;
+        std::optional<int64_t> expected;
+    };
+    const Row rows[] = {
+        {R"({})", true, std::nullopt},  // Control: absent
+        {R"({"from_timestamp":null})", true, std::nullopt},
+        {R"({"from_timestamp":1700000000123456})", true, 1700000000123456},  // Control
+        {R"({"from_timestamp":-5})", true, -5},
+        {R"({"from_timestamp":"12"})", false, std::nullopt},
+        {R"({"from_timestamp":1.5})", false, std::nullopt},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.payload);
+        JsonDocument doc;
+        JsonObject root;
+        const std::string json = std::string(R"({"type":"stream/clear","payload":)") +
+                                 row.payload + "}";
+        ASSERT_TRUE(parse(json.c_str(), doc, root));
+        StreamClearMessage msg;
+        EXPECT_EQ(process_stream_clear_message(root, &msg), row.accepted);
+        if (row.accepted) {
+            EXPECT_EQ(msg.from_timestamp, row.expected);
         }
     }
 }
@@ -607,6 +1011,54 @@ TEST(Protocol, GroupUpdatePlaybackStateValidation) {
     }
 }
 
+// messaging.md "group/update": a group_id is 43 base64url characters, and every message carries
+// it. One that is not is held as base64url(SHA-256(the bytes sent)) while not strict, and
+// rejected while strict, as is any other value or an absent one. While not strict, an empty one
+// and null clear the field, and an absent one or a value that is not a string is ignored. Each normalized id is the
+// independent `openssl dgst -sha256 -binary | base64 | tr '+/' '-_' | tr -d '='` of the row's id.
+TEST(Protocol, GroupIdIsKeptNormalizedOrRejected) {
+    struct Row {
+        const char* what;
+        std::string member;  // the payload's group_id member as JSON, empty when absent
+        GroupIdOutcome lenient;
+        std::string lenient_id;
+        GroupIdOutcome strict;
+    };
+    const std::string conforming = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN-_0";
+    const auto id = [](const std::string& text) { return R"("group_id":")" + text + R"(")"; };
+    const Row rows[] = {
+        {"Control: 43 base64url characters", id(conforming), GroupIdOutcome::KEPT, conforming,
+         GroupIdOutcome::KEPT},
+        {"a UUID, every character base64url", id("3f2504e0-4f89-41d3-9a0c-0305e82c3301"),
+         GroupIdOutcome::NORMALIZED, "FjYvVmOHs89abpL7Cphsdsog6zoMEsvfvQspUB4MGN8",
+         GroupIdOutcome::REJECTED},
+        {"44 base64url characters", id(std::string(44, 'A')), GroupIdOutcome::NORMALIZED,
+         "sGs_IMJG23ChNuOuR4fQ35bbT2k9IVwhiD08GXAPsnY", GroupIdOutcome::REJECTED},
+        {"43 characters, one the standard alphabet's '+'", id(std::string(42, 'A') + "+"),
+         GroupIdOutcome::NORMALIZED, "C13S2O6t-JcoZkUOBR_ny8n7ZMI_6i5jx3CqkE31o_w",
+         GroupIdOutcome::REJECTED},
+        {"empty", id(""), GroupIdOutcome::KEPT, "", GroupIdOutcome::REJECTED},
+        {"null", R"("group_id":null)", GroupIdOutcome::KEPT, "", GroupIdOutcome::REJECTED},
+        {"a number", R"("group_id":7)", GroupIdOutcome::IGNORED, "", GroupIdOutcome::REJECTED},
+        {"absent", "", GroupIdOutcome::IGNORED, "", GroupIdOutcome::REJECTED},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.what);
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse("{" + row.member + "}", doc, root));
+        IdText lenient_id{};
+        ASSERT_EQ(group_id_from_wire(root["group_id"], false, &lenient_id), row.lenient);
+        EXPECT_EQ(lenient_id.view(), row.lenient_id);
+
+        IdText strict_id{};
+        ASSERT_EQ(group_id_from_wire(root["group_id"], true, &strict_id), row.strict);
+        if (row.strict == GroupIdOutcome::KEPT) {
+            EXPECT_EQ(strict_id.view(), row.lenient_id);
+        }
+    }
+}
+
 // messaging.md "server/hello": name is required, so a message without it is rejected; server_id
 // comes from the Noise handshake result.
 TEST(Protocol, ServerHelloRequiresName) {
@@ -622,23 +1074,59 @@ TEST(Protocol, ServerHelloRequiresName) {
     ASSERT_TRUE(parse(R"({"type":"server/hello","payload":{"name":"srv"}})", doc_ok, root_ok));
     ServerHelloMessage ok;
     ASSERT_TRUE(process_server_hello_message(root_ok, &ok));
-    EXPECT_EQ(ok.name, "srv");
+    EXPECT_EQ(ok.name.view(), "srv");
+}
+
+// messaging.md "server/hello" and "group/update": a friendly name over 64 bytes is truncated at a
+// character boundary rather than rejected, and one of exactly 64 bytes is kept whole.
+TEST(Protocol, FriendlyNamesAreTruncatedToTheirCap) {
+    struct Case {
+        const char* what;
+        std::string name;
+        std::string kept;
+    };
+    const std::string below_cap(63, 'a');
+    const Case cases[] = {
+        {"Control: at the cap", below_cap + "a", below_cap + "a"},
+        // U+00E9 straddles the cap, so the cut lands before it.
+        {"a character straddling the cap", below_cap + "\xC3\xA9", below_cap},
+    };
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.what);
+
+        JsonDocument hello_doc;
+        JsonObject hello_root;
+        ASSERT_TRUE(parse(R"({"type":"server/hello","payload":{"name":")" + c.name + R"("}})",
+                          hello_doc, hello_root));
+        ServerHelloMessage hello;
+        ASSERT_TRUE(process_server_hello_message(hello_root, &hello));
+        EXPECT_EQ(hello.name.view(), c.kept);
+
+        JsonDocument group_doc;
+        JsonObject group_root;
+        ASSERT_TRUE(parse(R"({"type":"group/update","payload":{"group_name":")" + c.name + R"("}})",
+                          group_doc, group_root));
+        GroupUpdateMessage group;
+        ASSERT_TRUE(process_group_update_message(group_root, &group));
+        ASSERT_TRUE(group.group.group_name.has_value());
+        EXPECT_EQ(group.group.group_name->view(), c.kept);
+    }
 }
 
 // roles/source/v1.md "server/hello source@v1 support object": the codecs the server accepts in
 // client-stream/start, which must include pcm and flac, with unrecognized identifiers ignored. A
 // malformed object rejects only itself, never the hello.
 TEST(Protocol, ServerHelloSourceSupportListsAcceptedCodecs) {
-    constexpr uint8_t PCM_FLAC =
-        source_codec_bit(SendspinCodecFormat::PCM) | source_codec_bit(SendspinCodecFormat::FLAC);
+    using Codecs = EnumSet<SendspinCodecFormat>;
+    const Codecs PCM_FLAC{SendspinCodecFormat::PCM, SendspinCodecFormat::FLAC};
     struct Row {
         const char* payload;
-        std::optional<uint8_t> codecs;
+        std::optional<Codecs> codecs;
     };
     const Row rows[] = {
         // Control: a listed codec set parses.
         {R"("source@v1_support":{"supported_codecs":["pcm","flac","opus"]})",
-         PCM_FLAC | source_codec_bit(SendspinCodecFormat::OPUS)},
+         Codecs{SendspinCodecFormat::PCM, SendspinCodecFormat::FLAC, SendspinCodecFormat::OPUS}},
         // An unrecognized identifier is dropped, the rest kept.
         {R"("source@v1_support":{"supported_codecs":["pcm","mp3","flac"]})", PCM_FLAC},
         // A repeated identifier names its codec once.
@@ -670,100 +1158,103 @@ TEST(Protocol, ServerHelloSourceSupportListsAcceptedCodecs) {
     }
 }
 
-// If a visualizer stream advertises SPECTRUM in its `types`, a valid spectrum config with a
-// non-zero bin count must be present. Otherwise the expected size of binary spectrum messages
-// would be indeterminate, so the visualizer object is dropped, but only that object: the message
-// itself still parses so a well-formed player/artwork start alongside it is not lost.
-TEST(Protocol, StreamStartDropsSpectrumWithoutValidConfig) {
-    // (a) SPECTRUM advertised but no spectrum object at all.
-    {
+// roles/visualizer/v1.md "Server -> Client: stream/start visualizer object": types (a string[]) and
+// rate_max are required, tracks_downbeats is required if types includes 'beat', and a stream that
+// advertises SPECTRUM carries a valid spectrum config with a non-zero bin count, without which the
+// expected size of binary spectrum messages is indeterminate. Like any malformed section, a
+// visualizer object missing one rejects the whole message, so the valid player section beside it
+// does not start a stream. An unrecognized type string is skipped, and the types are a subset, so
+// a repeat is held once.
+TEST(Protocol, StreamStartRejectsAnIncompleteVisualizerSection) {
+    struct Row {
+        const char* name;
+        const char* visualizer;
+        bool accepted;
+        bool tracks_downbeats;
+        uint8_t spectrum_bins;  // 0: no spectrum config
+        EnumSet<VisualizerDataType> types{};
+    };
+    const Row rows[] = {
+        {"Control: SPECTRUM with a valid config",
+         R"({"types":["spectrum"],"rate_max":30,)"
+         R"("spectrum":{"n_disp_bins":32,"scale":"log","f_min":20,"f_max":20000}})",
+         true, false, 32, {VisualizerDataType::SPECTRUM}},
+        {"Control: beat with tracks_downbeats",
+         R"({"types":["beat"],"rate_max":30,"tracks_downbeats":true})", true, true, 0,
+         {VisualizerDataType::BEAT}},
+        {"Control: an unrecognized type is skipped and a repeated one counted once",
+         R"({"types":["peak","bogus","loudness","peak"],"rate_max":30})", true, false, 0,
+         {VisualizerDataType::LOUDNESS, VisualizerDataType::PEAK}},
+        {"no types", R"({"rate_max":30})", false, false, 0},
+        {"types that is not an array", R"({"types":"loudness","rate_max":30})", false, false, 0},
+        {"a types entry that is not a string", R"({"types":["loudness",42],"rate_max":30})", false,
+         false, 0},
+        {"no rate_max", R"({"types":["loudness"]})", false, false, 0},
+        {"a rate_max that is not an integer", R"({"types":["loudness"],"rate_max":"30"})", false,
+         false, 0},
+        {"beat without tracks_downbeats", R"({"types":["beat"],"rate_max":30})", false, false, 0},
+        {"a tracks_downbeats that is not a boolean",
+         R"({"types":["beat"],"rate_max":30,"tracks_downbeats":1})", false, false, 0},
+        {"SPECTRUM with no spectrum object", R"({"types":["spectrum"],"rate_max":30})", false,
+         false, 0},
+        {"a zero bin count",
+         R"({"types":["spectrum"],"rate_max":30,"spectrum":{"n_disp_bins":0,"scale":"log",)"
+         R"("f_min":20,"f_max":20000}})",
+         false, false, 0},
+        {"a bin count that is not an integer",
+         R"({"types":["spectrum"],"rate_max":30,"spectrum":{"n_disp_bins":"32","scale":"log",)"
+         R"("f_min":20,"f_max":20000}})",
+         false, false, 0},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
         JsonDocument doc;
         JsonObject root;
-        ASSERT_TRUE(parse(
-            R"({"type":"stream/start","payload":{"visualizer":{"types":["spectrum"]}}})", doc,
-            root));
-        StreamStartMessage msg;
-        EXPECT_TRUE(process_stream_start_message(root, &msg));
-        EXPECT_FALSE(msg.visualizer.has_value());
-    }
-    // (b) spectrum object present but n_disp_bins is zero.
-    {
-        JsonDocument doc;
-        JsonObject root;
-        ASSERT_TRUE(parse(R"({"type":"stream/start","payload":{"visualizer":{"types":["spectrum"],)"
-                          R"("spectrum":{"n_disp_bins":0}}}})",
+        ASSERT_TRUE(parse(std::string(R"({"type":"stream/start","payload":{)"
+                                      R"("player":{"codec":"pcm","sample_rate":48000,)"
+                                      R"("channels":2,"bit_depth":16},"visualizer":)") +
+                              row.visualizer + "}}",
                           doc, root));
         StreamStartMessage msg;
-        EXPECT_TRUE(process_stream_start_message(root, &msg));
-        EXPECT_FALSE(msg.visualizer.has_value());
+        EXPECT_EQ(process_stream_start_message(root, STREAM_START_ROLES, &msg), row.accepted);
+        EXPECT_EQ(msg.player.has_value(), row.accepted)
+            << "the player section survived a message the parser rejected";
+        ASSERT_EQ(msg.visualizer.has_value(), row.accepted);
+        if (row.accepted) {
+            EXPECT_EQ(msg.visualizer->rate_max, 30);
+            EXPECT_EQ(msg.visualizer->types, row.types);
+            EXPECT_EQ(msg.visualizer->tracks_downbeats, row.tracks_downbeats);
+            ASSERT_EQ(msg.visualizer->spectrum.has_value(), row.spectrum_bins != 0);
+            if (row.spectrum_bins != 0) {
+                EXPECT_EQ(msg.visualizer->spectrum->n_disp_bins, row.spectrum_bins);
+            }
+        }
     }
-    // (c) n_disp_bins present but not an integer.
-    {
-        JsonDocument doc;
-        JsonObject root;
-        ASSERT_TRUE(parse(R"({"type":"stream/start","payload":{"visualizer":{"types":["spectrum"],)"
-                          R"("spectrum":{"n_disp_bins":"32"}}}})",
-                          doc, root));
-        StreamStartMessage msg;
-        EXPECT_TRUE(process_stream_start_message(root, &msg));
-        EXPECT_FALSE(msg.visualizer.has_value());
-    }
-    // (d) a valid player start in the same message survives the malformed visualizer object.
-    {
-        JsonDocument doc;
-        JsonObject root;
-        ASSERT_TRUE(parse(R"({"type":"stream/start","payload":{)"
-                          R"("player":{"codec":"pcm","sample_rate":48000,"channels":2,)"
-                          R"("bit_depth":16},)"
-                          R"("visualizer":{"types":["spectrum"]}}})",
-                          doc, root));
-        StreamStartMessage msg;
-        EXPECT_TRUE(process_stream_start_message(root, &msg));
-        EXPECT_FALSE(msg.visualizer.has_value());
-        ASSERT_TRUE(msg.player.has_value());
-        EXPECT_EQ(msg.player->sample_rate, 48000U);
-    }
-
-    // Control: SPECTRUM advertised with a valid config is accepted.
-    JsonDocument doc_ok;
-    JsonObject root_ok;
-    ASSERT_TRUE(parse(R"({"type":"stream/start","payload":{"visualizer":{"types":["spectrum"],)"
-                      R"("rate_max":30,)"
-                      R"("spectrum":{"n_disp_bins":32,"scale":"log","f_min":20,"f_max":20000}}}})",
-                      doc_ok, root_ok));
-    StreamStartMessage ok;
-    ASSERT_TRUE(process_stream_start_message(root_ok, &ok));
-    ASSERT_TRUE(ok.visualizer.has_value());
-    EXPECT_EQ(ok.visualizer->rate_max, 30);
-    EXPECT_FALSE(ok.visualizer->tracks_downbeats);
-    ASSERT_TRUE(ok.visualizer->spectrum.has_value());
-    EXPECT_EQ(ok.visualizer->spectrum->n_disp_bins, 32);
 }
 
-// The color parser reads each component as a uint8, so a non-integer (or out-of-range) component
-// fails the type check and the whole color is left without a value.
 // supported_commands is validated element-by-element. The controller role is frozen at v1, so an
 // unrecognized command is a non-compliant value that is dropped (and logged), while the valid
-// commands around it are kept in order.
+// commands around it are kept. roles/controller/v1.md "server/state controller object" makes them
+// a subset, so a repeated command is held once.
 TEST(Protocol, ControllerSupportedCommandsValidation) {
     JsonDocument doc;
     JsonObject root;
     ASSERT_TRUE(parse(R"({"type":"server/state","payload":{"controller":)"
-                      R"({"supported_commands":["play","bogus","mute"]}}})",
+                      R"({"supported_commands":["mute","bogus","play","mute"]}}})",
                       doc, root));
-    ServerStateControllerObject controller;
+    ControllerStatePayload controller;
     ASSERT_TRUE(process_server_state_controller(root, &controller));
 
-    const auto& commands = controller.supported_commands;
-    ASSERT_EQ(commands.size(), 2u);  // "bogus" dropped
-    EXPECT_EQ(commands[0], SendspinControllerCommand::PLAY);
-    EXPECT_EQ(commands[1], SendspinControllerCommand::MUTE);
+    EXPECT_EQ(controller.supported_commands,
+              (ControllerCommandSet{SendspinControllerCommand::PLAY, SendspinControllerCommand::MUTE}))
+        << "\"bogus\" kept or a valid command dropped";
 }
 
 // A field the object omits goes back to its default, whatever the target struct held before, the
 // same way the metadata and color objects replace what they omit.
 TEST(Protocol, ControllerObjectReplacesEveryFieldItOmits) {
-    ServerStateControllerObject controller;
+    ControllerStatePayload controller;
+    controller.supported_commands = {SendspinControllerCommand::PAUSE};
     controller.volume = 50;
     controller.muted = true;
     controller.repeat = SendspinRepeatMode::ALL;
@@ -777,8 +1268,7 @@ TEST(Protocol, ControllerObjectReplacesEveryFieldItOmits) {
                       doc, root));
     ASSERT_TRUE(process_server_state_controller(root, &controller));
 
-    ASSERT_EQ(controller.supported_commands.size(), 1u);
-    EXPECT_EQ(controller.supported_commands[0], SendspinControllerCommand::PLAY);
+    EXPECT_EQ(controller.supported_commands, ControllerCommandSet{SendspinControllerCommand::PLAY});
     EXPECT_EQ(controller.volume, 0);
     EXPECT_FALSE(controller.muted);
     EXPECT_EQ(controller.repeat, SendspinRepeatMode::OFF);
@@ -806,7 +1296,7 @@ TEST(Protocol, ControllerSeekMaxIsParsedOnlyWhenServed) {
         ASSERT_TRUE(parse(std::string(R"({"type":"server/state","payload":{"controller":)") +
                               row.controller_json + "}}",
                           doc, root));
-        ServerStateControllerObject controller;
+        ControllerStatePayload controller;
         ASSERT_TRUE(process_server_state_controller(root, &controller));
         EXPECT_EQ(controller.seek_max_ms, row.expected);
     }
@@ -859,8 +1349,10 @@ TEST(Protocol, FormatTimeMessageRejectsTooSmallBuffer) {
 // ============================================================================
 
 TEST(Protocol, FormatClientCommandVolume) {
-    const std::string out = format_client_command_message(
-        {.command = SendspinControllerCommand::VOLUME, .volume = 50}, TestArena());
+    const std::string out = built_text([&](JsonDocument& message) {
+        build_client_command_message({.command = SendspinControllerCommand::VOLUME, .volume = 50},
+                                     message);
+    });
 
     JsonDocument doc;
     ASSERT_FALSE(deserializeJson(doc, out));
@@ -873,8 +1365,10 @@ TEST(Protocol, FormatClientCommandVolume) {
 
 // MUTE carries a boolean payload (a separate branch from VOLUME's uint8_t).
 TEST(Protocol, FormatClientCommandMute) {
-    const std::string out =
-        format_client_command_message({.command = SendspinControllerCommand::MUTE, .muted = true}, TestArena());
+    const std::string out = built_text([&](JsonDocument& message) {
+        build_client_command_message({.command = SendspinControllerCommand::MUTE, .muted = true},
+                                     message);
+    });
 
     JsonDocument doc;
     ASSERT_FALSE(deserializeJson(doc, out));
@@ -886,8 +1380,10 @@ TEST(Protocol, FormatClientCommandMute) {
 
 // SEEK carries an absolute position_ms; unrelated payload fields must not leak in.
 TEST(Protocol, FormatClientCommandSeek) {
-    const std::string out = format_client_command_message(
-        {.command = SendspinControllerCommand::SEEK, .position_ms = 30000}, TestArena());
+    const std::string out = built_text([&](JsonDocument& message) {
+        build_client_command_message(
+            {.command = SendspinControllerCommand::SEEK, .position_ms = 30000}, message);
+    });
 
     JsonDocument doc;
     ASSERT_FALSE(deserializeJson(doc, out));
@@ -900,8 +1396,10 @@ TEST(Protocol, FormatClientCommandSeek) {
 
 // SEEK_RELATIVE carries a signed offset_ms (negative offsets seek backward).
 TEST(Protocol, FormatClientCommandSeekRelative) {
-    const std::string out = format_client_command_message(
-        {.command = SendspinControllerCommand::SEEK_RELATIVE, .offset_ms = -10000}, TestArena());
+    const std::string out = built_text([&](JsonDocument& message) {
+        build_client_command_message(
+            {.command = SendspinControllerCommand::SEEK_RELATIVE, .offset_ms = -10000}, message);
+    });
 
     JsonDocument doc;
     ASSERT_FALSE(deserializeJson(doc, out));
@@ -913,8 +1411,11 @@ TEST(Protocol, FormatClientCommandSeekRelative) {
 
 // A parameter that does not match the command is dropped at serialization (position_ms on VOLUME).
 TEST(Protocol, FormatClientCommandDropsMismatchedParam) {
-    const std::string out = format_client_command_message(
-        {.command = SendspinControllerCommand::VOLUME, .volume = 40, .position_ms = 99999}, TestArena());
+    const std::string out = built_text([&](JsonDocument& message) {
+        build_client_command_message(
+            {.command = SendspinControllerCommand::VOLUME, .volume = 40, .position_ms = 99999},
+            message);
+    });
 
     JsonDocument doc;
     ASSERT_FALSE(deserializeJson(doc, out));
@@ -925,8 +1426,9 @@ TEST(Protocol, FormatClientCommandDropsMismatchedParam) {
 
 // A no-argument command (PLAY) emits just the command, with no payload fields present.
 TEST(Protocol, FormatClientCommandNoArgs) {
-    const std::string out =
-        format_client_command_message({.command = SendspinControllerCommand::PLAY}, TestArena());
+    const std::string out = built_text([&](JsonDocument& message) {
+        build_client_command_message({.command = SendspinControllerCommand::PLAY}, message);
+    });
 
     JsonDocument doc;
     ASSERT_FALSE(deserializeJson(doc, out));
@@ -947,7 +1449,8 @@ TEST(Protocol, FormatClientHelloDeviceInfoFieldsPresent) {
     info.mac_address = "aa:bb:cc:dd:ee:ff";
     msg.device_info = info;
 
-    const std::string out = format_client_hello_message(&msg, TestArena());
+    const std::string out =
+        built_text([&](JsonDocument& message) { build_client_hello_message(&msg, message); });
 
     JsonDocument doc;
     ASSERT_FALSE(deserializeJson(doc, out));
@@ -969,7 +1472,9 @@ TEST(Protocol, FormatClientHelloVisualizerSupport) {
     msg.visualizer_support = vis;
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_hello_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_hello_message(&msg, message);
+                                 })));
     EXPECT_STREQ(doc["payload"]["supported_roles"][0], "visualizer@v1");
     JsonObject support = doc["payload"]["visualizer@v1_support"];
     EXPECT_EQ(support["buffer_capacity"].as<int>(), 8192);
@@ -984,9 +1489,10 @@ TEST(Protocol, FormatClientHelloVisualizerSupport) {
 TEST(Protocol, FormatClientStateVisualizerCarriesStreamConfig) {
     ClientStateMessage msg;
     ClientVisualizerStateObject vis{};
-    vis.types = {VisualizerDataType::BEAT, VisualizerDataType::LOUDNESS,
-                 VisualizerDataType::F_PEAK, VisualizerDataType::SPECTRUM,
-                 VisualizerDataType::PEAK};
+    const std::array types = {VisualizerDataType::BEAT, VisualizerDataType::LOUDNESS,
+                              VisualizerDataType::F_PEAK, VisualizerDataType::SPECTRUM,
+                              VisualizerDataType::PEAK};
+    vis.types = types;
     vis.rate_max = 60;
     vis.spectrum = VisualizerSpectrumConfig{
         .n_disp_bins = 32,
@@ -997,7 +1503,9 @@ TEST(Protocol, FormatClientStateVisualizerCarriesStreamConfig) {
     msg.visualizer = vis;
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     JsonObject state = doc["payload"]["visualizer"];
     ASSERT_TRUE(state["types"].is<JsonArray>());
     EXPECT_EQ(state["types"].size(), 5U);
@@ -1020,7 +1528,9 @@ TEST(Protocol, FormatClientStateVisualizerWithoutTypesStillReportsRateMax) {
     msg.visualizer = vis;
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     ASSERT_TRUE(doc["payload"]["visualizer"]["types"].is<JsonArrayConst>());
     EXPECT_EQ(doc["payload"]["visualizer"]["types"].as<JsonArrayConst>().size(), 0u);
     EXPECT_EQ(doc["payload"]["visualizer"]["rate_max"].as<int>(), 24);
@@ -1032,7 +1542,9 @@ TEST(Protocol, FormatClientStateOmitsVisualizerWhenUnset) {
     ClientStateMessage msg;
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     EXPECT_TRUE(doc["payload"]["visualizer"].isUnbound());
 }
 
@@ -1043,18 +1555,195 @@ TEST(Protocol, FormatClientHelloDeviceInfoFieldsAbsent) {
     msg.device_info = DeviceInfoObject{};
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_hello_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_hello_message(&msg, message);
+                                 })));
     EXPECT_FALSE(doc["payload"]["device_info"]["product_name"].is<const char*>());
     EXPECT_FALSE(doc["payload"]["device_info"]["manufacturer"].is<const char*>());
     EXPECT_FALSE(doc["payload"]["device_info"]["software_version"].is<const char*>());
     EXPECT_FALSE(doc["payload"]["device_info"]["mac_address"].is<const char*>());
 }
 
+// ============================================================================
+// Application-specific roles in client/hello
+// ============================================================================
+
+// messaging.md "client/hello": application-specific roles follow the library's own roles in
+// supported_roles, and a support object is keyed "<role>_support", for a name as long as start()
+// admits too. The role without one sends no key, and the defined role keeps its place and its
+// support object.
+TEST(Protocol, FormatClientHelloApplicationRoles) {
+    ClientHelloMessage msg;
+    msg.name = "Speaker";
+    msg.supported_roles.push_back(SendspinRole::VISUALIZER);
+    VisualizerSupportObject vis{};
+    vis.buffer_capacity = 4096;
+    msg.visualizer_support = vis;
+    const std::string longest =
+        "_" + std::string(MAX_APPLICATION_ROLE_NAME_BYTES - 4, 'a') + "@v1";
+    const SendspinApplicationRole app_roles[] = {
+        {"_acme_pairing@v1", std::string(R"({"port":8930})")},
+        {"_acme_display@v2", std::nullopt},
+        {longest, std::string(R"({"b":true})")},
+    };
+    msg.application_roles = app_roles;
+
+    JsonDocument doc;
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_hello_message(&msg, message);
+                                 })));
+    JsonArrayConst roles = doc["payload"]["supported_roles"];
+    ASSERT_EQ(roles.size(), 4U);
+    EXPECT_STREQ(roles[0], "visualizer@v1");
+    EXPECT_STREQ(roles[1], "_acme_pairing@v1");
+    EXPECT_STREQ(roles[2], "_acme_display@v2");
+    EXPECT_EQ(roles[3].as<std::string>(), longest);
+
+    JsonObjectConst support = doc["payload"]["_acme_pairing@v1_support"];
+    ASSERT_FALSE(support.isNull());
+    EXPECT_EQ(support.size(), 1U);
+    EXPECT_EQ(support["port"].as<int>(), 8930);
+    EXPECT_TRUE(doc["payload"]["_acme_display@v2_support"].isUnbound());
+    EXPECT_TRUE(doc["payload"][longest + "_support"]["b"].as<bool>());
+    EXPECT_EQ(doc["payload"]["visualizer@v1_support"]["buffer_capacity"].as<int>(), 4096);
+}
+
+// README.md "Application-Specific Roles": a leading `_` and an explicit `@version`.
+TEST(ApplicationRole, NameNeedsLeadingUnderscoreAndVersion) {
+    struct Row {
+        const char* name;
+        std::string role;
+        bool expect_ok;
+    };
+    // MAX_APPLICATION_ROLE_NAME_BYTES bytes with "_" and "@v1"
+    const std::string longest =
+        "_" + std::string(MAX_APPLICATION_ROLE_NAME_BYTES - 4, 'a') + "@v1";
+    const Row rows[] = {
+        {"defined role", "player@v1", false},
+        {"no version", "_acme_display", false},
+        {"empty version", "_acme_display@", false},
+        {"no name", "_@v1", false},
+        {"two @", "_acme@v1@v2", false},
+        {"space", "_acme display@v1", false},
+        {"quote, which JSON escapes", "_acme\"display@v1", false},
+        {"backslash, which JSON escapes", "_acme\\display@v1", false},
+        {"DEL", "_acme\x7f" "display@v1", false},
+        {"non-ASCII", "_acme\xc3\xa9@v1", false},
+        {"empty", "", false},
+        {"one byte too long", "_a" + longest.substr(1), false},
+        // Control: well-formed names, the shortest and the longest included.
+        {"vendor-prefixed", "_acme_display@v1", true},
+        {"shortest", "_a@1", true},
+        {"longest", longest, true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        EXPECT_EQ(is_valid_application_role_name(row.role), row.expect_ok);
+    }
+}
+
+// The support object is embedded without a second parse, so start() sends ArduinoJson's own
+// serialization: anything but one JSON object, an object nested deeper than client/hello's 10
+// levels leave room for under its root and payload (messaging.md "client/hello"), or strings that
+// are not UTF-8 or hold a control byte (which the serializer would emit raw), is refused, and
+// lenient input the parser accepts goes out as standard JSON.
+TEST(ApplicationRole, SupportJsonIsNormalizedToOneObject) {
+    struct Row {
+        const char* name;
+        std::string json;
+        std::optional<std::string> expect;
+    };
+    // An object nested `levels` deep, itself level 1
+    const auto nested = [](size_t levels) {
+        std::string json = "{}";
+        for (size_t i = 1; i < levels; ++i) {
+            json = R"({"a":)" + json + "}";
+        }
+        return json;
+    };
+    const Row rows[] = {
+        {"nested 9 levels", nested(9), std::nullopt},
+        {"array", "[1]", std::nullopt},
+        {"number", "8930", std::nullopt},
+        {"truncated", R"({"port":)", std::nullopt},
+        {"trailing value", R"({"port":1}{})", std::nullopt},
+        {"trailing junk", R"({"port":1} x)", std::nullopt},
+        {"invalid UTF-8", "{\"a\":\"\xc3\x28\"}", std::nullopt},
+        {"surrogate in UTF-8", "{\"a\":\"\xed\xa0\x80\"}", std::nullopt},
+        {"empty", "", std::nullopt},
+        {"unquoted key", "{port:1}", R"({"port":1})"},
+        {"single quotes", "{'a':'b'}", R"({"a":"b"})"},
+        {"raw control byte", "{\"a\":\"x\x01\"}", std::nullopt},
+        {"escaped control byte", R"({"a":"x\u0001"})", std::nullopt},
+        // Control: objects, with surrounding whitespace, nesting and multi-byte UTF-8.
+        {"object", R"({"port":8930})", R"({"port":8930})"},
+        {"empty object", "{}", "{}"},
+        {"padded", " { \"a\" : {\"b\":[1,2]}}\n", R"({"a":{"b":[1,2]}})"},
+        {"nested 8 levels", nested(8), nested(8)},
+        {"UTF-8", "{\"a\":\"\xc3\xa9\xf0\x9f\x8e\xb5\"}", "{\"a\":\"\xc3\xa9\xf0\x9f\x8e\xb5\"}"},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        EXPECT_EQ(normalize_support_object_json(row.json), row.expect);
+    }
+}
+
+// messaging.md "client/hello": at most 16384 bytes. client_hello_fits() measures the longest hello
+// a connection could send from the one start() builds: unpaired access off ("false" is longer than
+// "true") and a MAC address where none was detected yet.
+TEST(Protocol, ClientHelloFitsMeasuresTheLongestHello) {
+    constexpr size_t CAP = 16384;
+    const auto wire_size = [](const ClientHelloMessage& msg) {
+        return built_text([&](JsonDocument& message) { build_client_hello_message(&msg, message); })
+            .size();
+    };
+    // What a detected MAC adds to the hello
+    size_t mac_bytes = 0;
+    {
+        ClientHelloMessage msg;
+        msg.device_info.emplace();
+        const size_t without = wire_size(msg);
+        msg.device_info->mac_address = "aa:bb:cc:dd:ee:ff";
+        mac_bytes = wire_size(msg) - without;
+    }
+
+    struct Row {
+        const char* name;
+        bool unpaired_access;
+        bool has_mac;
+        size_t size;  // the hello's size as given, set by padding its name
+        bool expect_fits;
+    };
+    const Row rows[] = {
+        {"one byte over", false, true, CAP + 1, false},
+        {"a MAC detected later puts it over", false, false, CAP - mac_bytes + 1, false},
+        {"unpaired access turned off puts it over", true, true, CAP, false},
+        // Control: the longest hello exactly at the cap.
+        {"exactly the cap", false, true, CAP, true},
+        {"room left for a MAC detected later", false, false, CAP - mac_bytes, true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        ClientHelloMessage msg;
+        msg.device_info.emplace();
+        if (row.has_mac) {
+            msg.device_info->mac_address = "aa:bb:cc:dd:ee:ff";
+        }
+        msg.unpaired_access_enabled = row.unpaired_access;
+        msg.name = "";  // a default string_view, with no data, goes out as null
+        const std::string name(row.size - wire_size(msg), 'n');
+        msg.name = name;
+        ASSERT_EQ(wire_size(msg), row.size);
+        EXPECT_EQ(client_hello_fits(msg), row.expect_fits);
+    }
+}
+
 // messaging.md "client/leave": the message carries no payload fields, but the envelope shape is
 // the same as every other message's.
 TEST(Protocol, FormatClientLeaveHasEmptyPayload) {
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_leave_message(TestArena())));
+    ASSERT_FALSE(deserializeJson(
+        doc, built_text([&](JsonDocument& message) { build_client_leave_message(message); })));
     EXPECT_STREQ(doc["type"].as<const char*>(), "client/leave");
     ASSERT_TRUE(doc["payload"].is<JsonObject>());
     EXPECT_EQ(doc["payload"].as<JsonObject>().size(), 0U);
@@ -1076,7 +1765,9 @@ TEST(Protocol, FormatClientStatePlayerCarriesTimingFields) {
     msg.player = player;
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     EXPECT_EQ(doc["payload"]["player"]["output_delay_ms"].as<uint16_t>(), 120);
     EXPECT_EQ(doc["payload"]["player"]["required_lead_time_ms"].as<uint16_t>(), 340);
     EXPECT_EQ(doc["payload"]["player"]["min_buffer_ms"].as<uint16_t>(), 560);
@@ -1088,13 +1779,17 @@ TEST(Protocol, FormatClientHelloPlayerSupportOmitsSupportedCommands) {
     ClientHelloMessage msg;
     msg.name = "Speaker";
     msg.supported_roles.push_back(SendspinRole::PLAYER);
+    const std::vector<AudioSupportedFormatObject> formats = {
+        {SendspinCodecFormat::FLAC, 2, 44100, 16}};
     PlayerSupportObject support{};
-    support.supported_formats = {{SendspinCodecFormat::FLAC, 2, 44100, 16}};
+    support.supported_formats = formats;
     support.buffer_capacity = 4096;
     msg.player_v1_support = support;
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_hello_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_hello_message(&msg, message);
+                                 })));
     EXPECT_TRUE(doc["payload"]["player@v1_support"]["supported_commands"].isUnbound());
     // Control: the support object is there, with the two fields the spec defines for it.
     EXPECT_EQ(doc["payload"]["player@v1_support"]["buffer_capacity"].as<int>(), 4096);
@@ -1102,21 +1797,23 @@ TEST(Protocol, FormatClientHelloPlayerSupportOmitsSupportedCommands) {
 }
 
 // roles/player/v1.md "client/state player object": supported_commands is a required key whose
-// value is the (possibly empty) list of commands the player accepts.
+// value is the (possibly empty) list of commands the player accepts. The set has a gap and is
+// built out of order, so every command it holds must still be listed.
 TEST(Protocol, FormatClientStatePlayerCarriesSupportedCommands) {
     ClientStateMessage msg;
     ClientPlayerStateObject player{};
-    player.supported_commands = {SendspinPlayerCommand::VOLUME, SendspinPlayerCommand::MUTE,
-                                 SendspinPlayerCommand::SET_OUTPUT_DELAY};
+    player.supported_commands = {SendspinPlayerCommand::SET_OUTPUT_DELAY,
+                                 SendspinPlayerCommand::VOLUME};
     msg.player = player;
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     JsonArrayConst commands = doc["payload"]["player"]["supported_commands"].as<JsonArrayConst>();
-    ASSERT_EQ(commands.size(), 3u);
+    ASSERT_EQ(commands.size(), 2u);
     EXPECT_STREQ(commands[0], "volume");
-    EXPECT_STREQ(commands[1], "mute");
-    EXPECT_STREQ(commands[2], "set_output_delay");
+    EXPECT_STREQ(commands[1], "set_output_delay");
 }
 
 // Control: a player that accepts no command reports the key as an empty array rather than
@@ -1126,7 +1823,9 @@ TEST(Protocol, FormatClientStatePlayerEmptySupportedCommandsIsStillEmitted) {
     msg.player = ClientPlayerStateObject{};
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     ASSERT_TRUE(doc["payload"]["player"]["supported_commands"].is<JsonArrayConst>());
     EXPECT_EQ(doc["payload"]["player"]["supported_commands"].as<JsonArrayConst>().size(), 0u);
 }
@@ -1153,7 +1852,9 @@ TEST(Protocol, FormatClientStatePlayerOmitsUnsetVolumeAndMuted) {
         msg.player = player;
 
         JsonDocument doc;
-        ASSERT_FALSE(deserializeJson(doc, format_client_state_message(&msg, TestArena())));
+        ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                         build_client_state_message(&msg, message);
+                                     })));
         EXPECT_EQ(doc["payload"]["player"]["volume"].is<int>(), row.volume.has_value());
         EXPECT_EQ(doc["payload"]["player"]["muted"].is<bool>(), row.muted.has_value());
     }
@@ -1166,7 +1867,9 @@ TEST(Protocol, FormatClientStatePlayerReportsZeroTimingFields) {
     msg.player = ClientPlayerStateObject{};
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     ASSERT_TRUE(doc["payload"]["player"]["required_lead_time_ms"].is<uint16_t>());
     ASSERT_TRUE(doc["payload"]["player"]["min_buffer_ms"].is<uint16_t>());
     EXPECT_EQ(doc["payload"]["player"]["required_lead_time_ms"].as<uint16_t>(), 0);
@@ -1178,13 +1881,18 @@ TEST(Protocol, FormatClientStatePlayerReportsZeroTimingFields) {
 // serializer that wrote one channel's value under another's key would be caught.
 TEST(Protocol, FormatClientStateArtworkChannels) {
     ClientStateMessage msg;
+    const std::array<ArtworkChannelFormatObject, 2> channel_formats = {{
+        {SendspinImageSource::ALBUM, SendspinImageFormat::JPEG, 320, 240},
+        {SendspinImageSource::ARTIST, SendspinImageFormat::PNG, 64, 48},
+    }};
     ClientArtworkStateObject artwork{};
-    artwork.channels.push_back({SendspinImageSource::ALBUM, SendspinImageFormat::JPEG, 320, 240});
-    artwork.channels.push_back({SendspinImageSource::ARTIST, SendspinImageFormat::PNG, 64, 48});
+    artwork.channels = channel_formats;
     msg.artwork = artwork;
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     JsonArrayConst channels = doc["payload"]["artwork"]["channels"].as<JsonArrayConst>();
     ASSERT_EQ(channels.size(), 2u);
     EXPECT_STREQ(channels[0]["source"], "album");
@@ -1205,12 +1913,17 @@ TEST(Protocol, FormatClientStateArtworkChannels) {
 // are required only for a channel that is actually served.
 TEST(Protocol, FormatClientStateArtworkNoneChannelOmitsFormatAndSize) {
     ClientStateMessage msg;
+    const std::array<ArtworkChannelFormatObject, 1> channel_formats = {{
+        {SendspinImageSource::NONE, SendspinImageFormat::JPEG, 320, 240},
+    }};
     ClientArtworkStateObject artwork{};
-    artwork.channels.push_back({SendspinImageSource::NONE, SendspinImageFormat::JPEG, 320, 240});
+    artwork.channels = channel_formats;
     msg.artwork = artwork;
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     JsonArrayConst channels = doc["payload"]["artwork"]["channels"].as<JsonArrayConst>();
     ASSERT_EQ(channels.size(), 1u);
     EXPECT_STREQ(channels[0]["source"], "none");
@@ -1225,7 +1938,9 @@ TEST(Protocol, FormatClientStateOmitsArtworkWhenUnset) {
     ClientStateMessage msg;
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     EXPECT_TRUE(doc["payload"]["artwork"].isUnbound());
 }
 
@@ -1238,7 +1953,9 @@ TEST(Protocol, FormatClientStateReportsAvailabilityAsABoolean) {
         msg.available = available;
 
         JsonDocument doc;
-        ASSERT_FALSE(deserializeJson(doc, format_client_state_message(&msg, TestArena())));
+        ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                         build_client_state_message(&msg, message);
+                                     })));
         ASSERT_TRUE(doc["payload"]["available"].is<bool>());
         EXPECT_EQ(doc["payload"]["available"].as<bool>(), available);
         EXPECT_FALSE(doc["payload"]["state"].is<const char*>())
@@ -1254,7 +1971,8 @@ TEST(Protocol, FormatClientStateReportsAvailabilityAsABoolean) {
 TEST(Protocol, ClientHelloNoClientIdOrVersion) {
     ClientHelloMessage msg;
     msg.name = "TestDevice";
-    const std::string out = format_client_hello_message(&msg, TestArena());
+    const std::string out =
+        built_text([&](JsonDocument& message) { build_client_hello_message(&msg, message); });
 
     JsonDocument doc;
     ASSERT_FALSE(deserializeJson(doc, out));
@@ -1271,7 +1989,9 @@ TEST(Protocol, ClientHelloOmitsTrustLevel) {
     msg.name = "TestDevice";
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_hello_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_hello_message(&msg, message);
+                                 })));
     EXPECT_TRUE(doc["payload"]["trust_level"].isUnbound());
     // Control: the sibling always-emitted field is still there.
     EXPECT_TRUE(doc["payload"]["unpaired_access"]["enabled"].is<bool>());
@@ -1286,7 +2006,9 @@ TEST(Protocol, ClientHelloUnpairedAccessIsAlwaysEmitted) {
         msg.unpaired_access_enabled = enabled;
 
         JsonDocument doc;
-        ASSERT_FALSE(deserializeJson(doc, format_client_hello_message(&msg, TestArena())));
+        ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                         build_client_hello_message(&msg, message);
+                                     })));
         EXPECT_EQ(doc["payload"]["unpaired_access"]["enabled"].as<bool>(), enabled);
     }
 }
@@ -1296,16 +2018,19 @@ TEST(Protocol, ClientHelloUnpairedAccessIsAlwaysEmitted) {
 TEST(Protocol, ClientHelloPairMethodsAreKeyedByMethod) {
     ClientHelloMessage msg;
     msg.name = "TestDevice";
+    const std::vector<std::string> locations = {"device"};
     PairMethodDescriptor psk_desc;
     psk_desc.method = SendspinPairMethod::PAIRING_PSK;
-    psk_desc.locations = std::vector<std::string>{"device"};
-    msg.supported_pair_methods.push_back(std::move(psk_desc));
+    psk_desc.locations = locations;
+    msg.supported_pair_methods.push_back(psk_desc);
     PairMethodDescriptor static_desc;
     static_desc.method = SendspinPairMethod::STATIC_PAIRING_CODE;
-    msg.supported_pair_methods.push_back(std::move(static_desc));
+    msg.supported_pair_methods.push_back(static_desc);
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_hello_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_hello_message(&msg, message);
+                                 })));
     JsonObjectConst methods = doc["payload"]["supported_pair_methods"].as<JsonObjectConst>();
     ASSERT_EQ(methods.size(), 2u);
     ASSERT_TRUE(methods["pairing_psk"].is<JsonObjectConst>());
@@ -1326,7 +2051,9 @@ TEST(Protocol, ClientHelloNoSupportedPairMethods) {
     // supported_pair_methods is empty by default
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_hello_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_hello_message(&msg, message);
+                                 })));
     ASSERT_TRUE(doc["payload"]["supported_pair_methods"].is<JsonObjectConst>());
     EXPECT_EQ(doc["payload"]["supported_pair_methods"].as<JsonObjectConst>().size(), 0u);
 }
@@ -1341,7 +2068,7 @@ TEST(Protocol, ServerActivateParsesTheActivitiesList) {
     struct Row {
         const char* name;
         const char* activities_json;
-        std::vector<SendspinActivity> expected;
+        ActivitySet expected;
     };
     const Row rows[] = {
         {"Control: one activity", R"(["playback"])", {SendspinActivity::PLAYBACK}},
@@ -1368,19 +2095,52 @@ TEST(Protocol, ServerActivateParsesTheActivitiesList) {
     }
 }
 
-TEST(Protocol, ServerActivateWithActiveRoles) {
-    JsonDocument doc;
-    JsonObject root;
-    ASSERT_TRUE(parse(
-        R"({"type":"server/activate","payload":{"activities":["playback"],"active_roles":["player@v1","metadata@v1"]}})",
-        doc, root));
-
-    ServerActivateMessage msg;
-    ASSERT_TRUE(process_server_activate_message(root, &msg));
-    ASSERT_TRUE(msg.active_roles.has_value());
-    ASSERT_EQ(msg.active_roles->size(), 2u);
-    EXPECT_EQ((*msg.active_roles)[0], "player@v1");
-    EXPECT_EQ((*msg.active_roles)[1], "metadata@v1");
+// messaging.md "server/activate": a present active_roles is the new set, read as the roles this
+// library implements plus whether it names any role at all. A version this library does not
+// implement sets no bit but still makes the set non-empty, which admission reads, and so does an
+// entry that is not a string. A null active_roles keeps the prior set, and one that is not an array
+// rejects the activate.
+TEST(Protocol, ServerActivateReadsActiveRoles) {
+    struct Row {
+        const char* name;
+        const char* roles_json;
+        bool accepted;
+        bool has_roles;
+        uint16_t mask;
+        bool empty;
+    };
+    const Row rows[] = {
+        {"Control: implemented roles", R"(["player@v1","metadata@v1"])", true, true,
+         static_cast<uint16_t>(role_mask_bit(SendspinRole::PLAYER) |
+                               role_mask_bit(SendspinRole::METADATA)),
+         false},
+        {"a version this library does not implement", R"(["player@v2"])", true, true, 0, false},
+        {"an explicit empty set", "[]", true, true, 0, true},
+        {"an entry that is not a string", "[7]", true, true, 0, false},
+        {"null keeps the prior set", "null", true, false, 0, false},
+        {"a string", R"("player@v1")", false, false, 0, false},
+        {"an object", R"({"player@v1":true})", false, false, 0, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(std::string(R"({"type":"server/activate","payload":{"activities":)"
+                                      R"(["playback"],"active_roles":)") +
+                              row.roles_json + "}}",
+                          doc, root));
+        ServerActivateMessage msg;
+        const bool accepted = process_server_activate_message(root, &msg);
+        EXPECT_EQ(accepted, row.accepted);
+        if (!accepted || !row.accepted) {
+            continue;
+        }
+        EXPECT_EQ(msg.active_roles.has_value(), row.has_roles);
+        if (row.has_roles && msg.active_roles.has_value()) {
+            EXPECT_EQ(msg.active_roles->mask(), row.mask);
+            EXPECT_EQ(msg.active_roles->empty(), row.empty);
+        }
+    }
 }
 
 // messaging.md "server/activate" nests the pairing parameters: payload.pairing =
@@ -1515,7 +2275,7 @@ TEST(Protocol, DetermineMessageTypeHandshakeAndPairingTypes) {
     EXPECT_EQ(determine_message_type(root), SendspinServerToClientMessageType::UNKNOWN);
 }
 
-// format_client_pair_finalize_message: the exact wire shape (pairing.md "Client -> Server:
+// build_client_pair_finalize_message: the exact wire shape (pairing.md "Client -> Server:
 // client/pair-finalize"). long_term_psk is base64url of the 32-byte PSK with no padding, so it is
 // exactly 43 characters and decodes back to the bytes that went in.
 TEST(Protocol, FormatClientPairFinalizeWireShape) {
@@ -1527,10 +2287,11 @@ TEST(Protocol, FormatClientPairFinalizeWireShape) {
 
     for (const auto& psk : {zeros, counted}) {
         SCOPED_TRACE(psk[0] == 0 ? "all-zero psk" : "counting psk");
-        const std::string out = format_client_pair_finalize_message(psk, TestArena());
+        const std::string out = built_text(
+            [&](JsonDocument& message) { build_client_pair_finalize_message(psk, message); });
 
         JsonDocument doc;
-        ASSERT_FALSE(deserializeJson(doc, out)) << "format_client_pair_finalize produced invalid "
+        ASSERT_FALSE(deserializeJson(doc, out)) << "build_client_pair_finalize_message produced invalid "
                                                    "JSON";
         EXPECT_STREQ(doc["type"], "client/pair-finalize");
 
@@ -1548,18 +2309,57 @@ TEST(Protocol, FormatClientPairFinalizeWireShape) {
     }
 }
 
-// format_client_pair_retry_message: the message that asks for another round carries an empty
+// build_client_pair_retry_message: the message that asks for another round carries an empty
 // payload object and nothing else (pairing.md "Client -> Server: client/pair-retry"). The
 // binding values are unchanged across rounds, so a field naming any of them would be wrong, not
 // merely redundant.
 TEST(Protocol, FormatClientPairRetryWireShape) {
-    const std::string out = format_client_pair_retry_message(TestArena());
+    const std::string out =
+        built_text([&](JsonDocument& message) { build_client_pair_retry_message(message); });
     JsonDocument doc;
     ASSERT_FALSE(deserializeJson(doc, out));
     EXPECT_STREQ(doc["type"], "client/pair-retry");
     ASSERT_TRUE(doc["payload"].is<JsonObject>());
     EXPECT_EQ(doc["payload"].as<JsonObjectConst>().size(), 0u);
     EXPECT_EQ(doc.as<JsonObjectConst>().size(), 2u);
+}
+
+// docs/conventions.md "Embedded resource discipline": a log line prints at most
+// PEER_TEXT_LOG_BYTES of a peer's unrecognized value, however long the value is.
+TEST(Protocol, UnrecognizedPeerTextIsLoggedOnlyUpToTheBound) {
+    const std::string value(4 * PEER_TEXT_LOG_BYTES, 'x');
+    struct Row {
+        const char* name;
+        std::string json;
+        bool (*process)(JsonObject);
+    };
+    const Row rows[] = {
+        {"server/activate pairing.method",
+         R"({"type":"server/activate","payload":{"activities":["pairing"],)"
+         R"("pairing":{"method":")" +
+             value + R"("}}})",
+         [](JsonObject root) {
+             ServerActivateMessage msg;
+             return process_server_activate_message(root, &msg);
+         }},
+        {"pair/abort reason", R"({"type":"pair/abort","payload":{"reason":")" + value + R"("}})",
+         [](JsonObject root) {
+             PairAbortMessage msg;
+             return process_pair_abort_message(root, &msg);
+         }},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        JsonDocument doc;
+        JsonObject root;
+        ASSERT_TRUE(parse(row.json, doc, root));
+        StderrCapture capture;
+        (void)row.process(root);
+        const std::string log = capture.release();
+        EXPECT_NE(log.find(value.substr(0, PEER_TEXT_LOG_BYTES)), std::string::npos)
+            << "Control: the value is logged at all: " << log;
+        EXPECT_EQ(log.find(value.substr(0, PEER_TEXT_LOG_BYTES + 1)), std::string::npos) << log;
+    }
 }
 
 TEST(Protocol, FormatPairAbortWireShape) {
@@ -1569,7 +2369,8 @@ TEST(Protocol, FormatPairAbortWireShape) {
         PairAbortReason::USER_CANCELLED,
     };
     for (const auto reason : reasons) {
-        const std::string out = format_pair_abort_message(reason, TestArena());
+        const std::string out =
+            built_text([&](JsonDocument& message) { build_pair_abort_message(reason, message); });
         JsonDocument doc;
         ASSERT_FALSE(deserializeJson(doc, out)) << "invalid JSON for reason " << to_cstr(reason);
         EXPECT_STREQ(doc["type"], "pair/abort");
@@ -1588,7 +2389,8 @@ TEST(Protocol, PairAbortMessageParseRoundTrip) {
         PairAbortReason::USER_CANCELLED,
     };
     for (const auto reason : reasons) {
-        const std::string out = format_pair_abort_message(reason, TestArena());
+        const std::string out =
+            built_text([&](JsonDocument& message) { build_pair_abort_message(reason, message); });
         JsonDocument doc;
         JsonObject root;
         ASSERT_TRUE(parse(out, doc, root)) << "invalid JSON for " << to_cstr(reason);
@@ -1651,26 +2453,32 @@ TEST(Protocol, Be64HelpersAreBigEndianAndRoundTrip) {
 TEST(Protocol, FormatClientHelloSourceSupport) {
     ClientHelloMessage msg;
     msg.name = "Line In";
-    msg.supported_roles = {SendspinRole::SOURCE};
+    msg.supported_roles.push_back(SendspinRole::SOURCE);
 
     msg.source_v1_support = SourceSupportObject{.line_sense = true};
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_hello_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_hello_message(&msg, message);
+                                 })));
     EXPECT_STREQ(doc["payload"]["supported_roles"][0], "source@v1");
     ASSERT_TRUE(doc["payload"]["source@v1_support"]["features"]["line_sense"].is<bool>());
     EXPECT_TRUE(doc["payload"]["source@v1_support"]["features"]["line_sense"].as<bool>());
 
     msg.source_v1_support = SourceSupportObject{};
     JsonDocument doc_no_features;
-    ASSERT_FALSE(deserializeJson(doc_no_features, format_client_hello_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc_no_features, built_text([&](JsonDocument& message) {
+                                     build_client_hello_message(&msg, message);
+                                 })));
     ASSERT_TRUE(doc_no_features["payload"]["source@v1_support"].is<JsonObject>());
     EXPECT_EQ(doc_no_features["payload"]["source@v1_support"].as<JsonObject>().size(), 0U);
 
     // Control: a client without the role sends no support object.
-    msg.supported_roles = {};
+    msg.supported_roles.clear();
     msg.source_v1_support.reset();
     JsonDocument doc_unset;
-    ASSERT_FALSE(deserializeJson(doc_unset, format_client_hello_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc_unset, built_text([&](JsonDocument& message) {
+                                     build_client_hello_message(&msg, message);
+                                 })));
     EXPECT_TRUE(doc_unset["payload"]["source@v1_support"].isUnbound());
 }
 
@@ -1679,18 +2487,24 @@ TEST(Protocol, FormatClientHelloSourceSupport) {
 TEST(Protocol, FormatClientStateSourceObject) {
     ClientStateMessage msg;
     JsonDocument doc_unset;
-    ASSERT_FALSE(deserializeJson(doc_unset, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc_unset, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     EXPECT_TRUE(doc_unset["payload"]["source"].isUnbound());
 
     msg.source = ClientSourceStateObject{};
     JsonDocument doc_empty;
-    ASSERT_FALSE(deserializeJson(doc_empty, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc_empty, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     ASSERT_TRUE(doc_empty["payload"]["source"].is<JsonObject>());
     EXPECT_EQ(doc_empty["payload"]["source"].as<JsonObject>().size(), 0U);
 
     msg.source = ClientSourceStateObject{.signal = SourceSignal::ABSENT};
     JsonDocument doc_signal;
-    ASSERT_FALSE(deserializeJson(doc_signal, format_client_state_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc_signal, built_text([&](JsonDocument& message) {
+                                     build_client_state_message(&msg, message);
+                                 })));
     EXPECT_STREQ(doc_signal["payload"]["source"]["signal"], "absent");
 }
 
@@ -1704,7 +2518,9 @@ TEST(Protocol, FormatClientStreamStart) {
     msg.bit_depth = 16;
 
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_stream_start_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc, built_text([&](JsonDocument& message) {
+                                     build_client_stream_start_message(&msg, message);
+                                 })));
     EXPECT_STREQ(doc["type"], "client-stream/start");
     JsonObject pcm = doc["payload"]["source"];
     EXPECT_STREQ(pcm["codec"], "pcm");
@@ -1718,7 +2534,9 @@ TEST(Protocol, FormatClientStreamStart) {
     msg.bit_depth = 24;
     msg.codec_header = "c2VuZHNwaW4=";
     JsonDocument doc_flac;
-    ASSERT_FALSE(deserializeJson(doc_flac, format_client_stream_start_message(&msg, TestArena())));
+    ASSERT_FALSE(deserializeJson(doc_flac, built_text([&](JsonDocument& message) {
+                                     build_client_stream_start_message(&msg, message);
+                                 })));
     JsonObject flac = doc_flac["payload"]["source"];
     EXPECT_STREQ(flac["codec"], "flac");
     EXPECT_EQ(flac["bit_depth"].as<int>(), 24);
@@ -1729,7 +2547,8 @@ TEST(Protocol, FormatClientStreamStart) {
 // object.
 TEST(Protocol, FormatClientStreamEndHasEmptyPayload) {
     JsonDocument doc;
-    ASSERT_FALSE(deserializeJson(doc, format_client_stream_end_message(TestArena())));
+    ASSERT_FALSE(deserializeJson(
+        doc, built_text([&](JsonDocument& message) { build_client_stream_end_message(message); })));
     EXPECT_STREQ(doc["type"].as<const char*>(), "client-stream/end");
     ASSERT_TRUE(doc["payload"].is<JsonObject>());
     EXPECT_EQ(doc["payload"].as<JsonObject>().size(), 0U);

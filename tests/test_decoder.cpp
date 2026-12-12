@@ -37,7 +37,6 @@ using sendspin::AudioStreamInfo;
 using sendspin::SendspinDecoder;
 using sendspin::SyncContext;
 using sendspin::SyncTask;
-using sendspin::TransferBuffer;
 
 namespace {
 
@@ -118,6 +117,25 @@ TEST(Decoder, FlacChunkWithSeveralFramesDecodesEveryFrame) {
     EXPECT_EQ(decode_resuming(resumed, FLAC_FRAMES, resumed.get_decode_buffer_size(), &calls),
               flac_source_pcm());
     EXPECT_EQ(calls, 3);
+}
+
+// The sync task keeps one decoder for its run and resets it between streams, so a FLAC stream that
+// follows another decodes from its own header on the same FLAC decoder (the protected
+// flac_decoder(), since a decoder object kept across streams shows nowhere else).
+TEST(Decoder, FlacStreamAfterAResetDecodesOnTheSameDecoder) {
+    SendspinDecoder decoder;
+    start_flac(decoder);
+    int calls = 0;
+    ASSERT_EQ(decode_resuming(decoder, FLAC_FRAMES, 3 * FLAC_FRAME_PCM_BYTES, &calls),
+              flac_source_pcm());
+    const micro_flac::FLACDecoder* const first = decoder.flac_decoder();
+
+    decoder.reset_decoders();
+    EXPECT_EQ(decoder.flac_decoder(), first) << "the reset released the FLAC decoder";
+    start_flac(decoder);
+    EXPECT_EQ(decoder.flac_decoder(), first) << "a new FLAC decoder was built for the stream";
+    EXPECT_EQ(decode_resuming(decoder, FLAC_FRAMES, 3 * FLAC_FRAME_PCM_BYTES, &calls),
+              flac_source_pcm());
 }
 
 // Out of room, the decoder stops at a frame boundary and reports how far it got.
@@ -232,6 +250,48 @@ TEST(Decoder, OpusPacketLongerThanTheEstimateRaisesItAndDecodesOnRetry) {
     EXPECT_EQ(consumed, packet.size());
     EXPECT_EQ(decoded, info.frames_to_bytes(OPUS_FRAMES_40_MS));
 }
+
+// The sync task resets its decoder at every codec header, an in-place format change included, so
+// the Opus state is initialized again in the storage it already holds when that is large enough and
+// grown when it is not. Reached: the protected opus_decoder_buf_, since storage kept across headers
+// shows nowhere else.
+TEST(Decoder, OpusStateGrowsForMoreChannelsAndIsKeptForFewer) {
+    const std::vector<uint8_t> packet = opus_packet_40_ms();
+    ASSERT_FALSE(packet.empty());
+    const size_t mono_state = static_cast<size_t>(opus_decoder_get_size(1));
+    const size_t stereo_state = static_cast<size_t>(opus_decoder_get_size(2));
+    struct Row {
+        const char* name;
+        uint8_t channels;
+        size_t state_size;
+    };
+    const Row rows[] = {
+        {"mono, the first header", 1, mono_state},
+        {"stereo after mono: grown", 2, stereo_state},
+        {"mono after stereo: kept", 1, stereo_state},
+    };
+
+    SendspinDecoder decoder;
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        const sendspin::DummyHeader header{
+            .sample_rate = 48000, .bits_per_sample = 16, .channels = row.channels};
+        AudioStreamInfo info;
+        decoder.reset_decoders();
+        ASSERT_TRUE(decoder.process_header(reinterpret_cast<const uint8_t*>(&header),
+                                           sizeof(header), sendspin::CHUNK_TYPE_OPUS_DUMMY_HEADER,
+                                           &info));
+        EXPECT_EQ(decoder.opus_decoder_buf_.size(), row.state_size);
+
+        std::vector<uint8_t> buffer(info.frames_to_bytes(OPUS_FRAMES_40_MS));
+        size_t consumed = 0;
+        size_t decoded = 0;
+        ASSERT_TRUE(decoder.decode_audio_chunk(packet.data(), packet.size(), buffer.data(),
+                                               buffer.size(), &consumed, &decoded));
+        EXPECT_EQ(consumed, packet.size());
+        EXPECT_EQ(decoded, info.frames_to_bytes(OPUS_FRAMES_40_MS));
+    }
+}
 #endif
 
 namespace {
@@ -244,10 +304,9 @@ void start_context(SyncContext& context, const std::vector<uint8_t>& header,
     ASSERT_TRUE(context.decoder->process_header(header.data(), header.size(), header_type,
                                                 &context.current_stream_info));
     context.bytes_per_frame = context.current_stream_info.frames_to_bytes(1);
-    context.decode_buffer =
-        TransferBuffer::create(context.decoder->get_decode_buffer_size() + context.bytes_per_frame,
-                               sendspin::MemoryLocation::PREFER_EXTERNAL);
-    ASSERT_NE(context.decode_buffer, nullptr);
+    ASSERT_TRUE(context.decode_buffer.allocate(
+        context.decoder->get_decode_buffer_size() + context.bytes_per_frame,
+        sendspin::MemoryLocation::PREFER_EXTERNAL));
 }
 
 /// Storage for an inbound ring item holding `chunk` as its encoded bytes, laid out as the sync
@@ -268,7 +327,8 @@ std::vector<uint32_t> chunk_item(const std::vector<uint8_t>& chunk) {
 
 // The sync task decodes a chunk all or nothing: every frame, growing the buffer as the decoder
 // asks, or, when any part fails or the whole decodes past roles/player/v1.md "Server Audio Send
-// Constraints" (150 ms), none of it.
+// Constraints" (150 ms), none of it. Reached: SyncTask::decode_whole_chunk(), since nothing public
+// runs that loop without the sync thread.
 TEST(SyncTaskDecodeWholeChunk, DecodesEveryFrameOrLeavesTheBufferEmpty) {
     const std::vector<uint8_t> stereo_48k_header(
         reinterpret_cast<const uint8_t*>(&STEREO_48K_HEADER),
@@ -309,11 +369,11 @@ TEST(SyncTaskDecodeWholeChunk, DecodesEveryFrameOrLeavesTheBufferEmpty) {
         EXPECT_EQ(SyncTask::decode_whole_chunk(context),
                   row.output_bytes != 0 ? sendspin::DecodeResult::SUCCESS
                                         : sendspin::DecodeResult::FAILED);
-        EXPECT_EQ(context.decode_buffer->available(), row.output_bytes);
+        EXPECT_EQ(context.decode_buffer.available(), row.output_bytes);
         if (row.header_type == sendspin::CHUNK_TYPE_FLAC_HEADER && row.output_bytes != 0) {
             const std::vector<uint8_t> pcm = flac_source_pcm();
-            ASSERT_EQ(context.decode_buffer->available(), pcm.size());
-            EXPECT_EQ(std::memcmp(context.decode_buffer->get_buffer_start(), pcm.data(), pcm.size()),
+            ASSERT_EQ(context.decode_buffer.available(), pcm.size());
+            EXPECT_EQ(std::memcmp(context.decode_buffer.get_buffer_start(), pcm.data(), pcm.size()),
                       0);
         }
     }

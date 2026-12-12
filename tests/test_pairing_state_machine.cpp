@@ -22,7 +22,7 @@
 // The device under test is the CPace RESPONDER; the "server" side is simulated in-test with
 // a CPace INITIATOR (see cpace.h). A FakeConnection (adapted from TestConnection in
 // tests/test_noise_transport.cpp) stands in for the transport: it reports a canned Noise
-// handshake hash while leaving the Noise session unset, so SendspinConnection::send_app_json
+// handshake hash while leaving the Noise session unset, so SendspinConnection::send_json
 // emits raw JSON via send_text_message, which this file parses directly with ArduinoJson.
 //
 // The fixture stops the protocol task right after start() and plays its part on the test
@@ -52,6 +52,7 @@
 #include "sendspin/client.h"
 #include "sendspin/config.h"
 #include "sendspin/types.h"
+#include "test_util.h"
 #include "wrap_test_helpers.h"
 
 #include <ArduinoJson.h>
@@ -66,7 +67,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -100,7 +103,8 @@ public:
     }
     bool is_connected() const override { return this->connected_; }
 
-    SsErr send_text_message(const std::string& msg) override {
+    SsErr send_text_message(const char* text, size_t len) override {
+        const std::string msg(text, len);
         sent_text_.push_back(msg);
         return SsErr::OK;
     }
@@ -113,7 +117,7 @@ public:
     // Test-only seam: canned handshake hash without a Noise session
 
     /// Report a fixed 32-byte handshake hash while leaving noise_session_ (and therefore
-    /// noise_active_) unset, so send_app_json() routes through send_text_message() as raw JSON.
+    /// noise_active_) unset, so send_json() routes through send_text_message() as raw JSON.
     std::optional<std::array<uint8_t, 32>> get_noise_handshake_hash() const override {
         return this->canned_hash_;
     }
@@ -162,18 +166,18 @@ struct PairingEvent {
 
 class RecordingListener : public SendspinClientListener {
 public:
-    void on_pairing_started(const std::string& server_id) override {
-        this->events_.push_back({PairingEventKind::STARTED, server_id, {}, {}, {}});
+    void on_pairing_attempt(std::string_view server_id) override {
+        this->events_.push_back({PairingEventKind::STARTED, std::string(server_id), {}, {}, {}});
     }
-    void on_pairing_succeeded(const std::string& server_id) override {
-        this->events_.push_back({PairingEventKind::SUCCEEDED, server_id, {}, {}, {}});
+    void on_paired(std::string_view server_id) override {
+        this->events_.push_back({PairingEventKind::SUCCEEDED, std::string(server_id), {}, {}, {}});
     }
-    void on_pairing_failed(const std::string& server_id, SendspinPairAbortReason reason) override {
-        this->events_.push_back({PairingEventKind::FAILED, server_id, reason, {}, {}});
+    void on_pairing_aborted(std::string_view server_id, SendspinPairAbortReason reason) override {
+        this->events_.push_back({PairingEventKind::FAILED, std::string(server_id), reason, {}, {}});
     }
-    void on_display_pairing_code(const std::string& code,
-                                 SendspinPairingCodeFormat format) override {
-        this->events_.push_back({PairingEventKind::DISPLAY_CODE, {}, {}, code, format});
+    void on_pairing_code(std::string_view code, SendspinPairingCodeFormat format) override {
+        this->events_.push_back(
+            {PairingEventKind::DISPLAY_CODE, {}, {}, std::string(code), format});
     }
     void on_clear_pairing_code() override {
         this->events_.push_back({PairingEventKind::CLEAR_CODE, {}, {}, {}, {}});
@@ -259,14 +263,14 @@ public:
     bool is_network_ready() override { return false; }
 };
 
-/// Persistence provider that stores nothing. Counts save_blob() calls per key, still returning
+/// Persistence provider that stores nothing. Counts write_blob() calls per key, still returning
 /// false like the base class default, so tests can assert on write counts (e.g. the
 /// note_last_played_server() dedup guard) without disturbing the always-fails behavior the
 /// record-storage-failure tests rely on.
 class FakePersistenceProvider : public SendspinPersistenceProvider {
 public:
-    bool save_blob(const std::string& key, const uint8_t* /*data*/, size_t /*len*/) override {
-        this->save_attempts_[key]++;
+    bool write_blob(std::string_view key, std::span<const uint8_t> /*data*/) override {
+        this->save_attempts_[std::string(key)]++;
         return false;
     }
 
@@ -376,9 +380,9 @@ struct ServerStandIn {
 
     /// Start the initiator over the PRS the operator entered and the sid for one round; the
     /// defaults are make_sid()'s (see its doc comment).
-    bool start(const std::vector<uint8_t>& prs, const std::array<uint8_t, 32>& handshake_hash,
+    bool start(std::span<const uint8_t> prs, const std::array<uint8_t, 32>& handshake_hash,
                uint32_t pairing_index = 1, uint32_t round = 1) {
-        this->prs = prs;
+        this->prs.assign(prs.begin(), prs.end());
         const std::vector<uint8_t> empty;
         return this->initiator.start(CPaceRole::INITIATOR, prs,
                                      make_sid(handshake_hash, pairing_index, round), empty,
@@ -405,10 +409,15 @@ struct CodeEmissionResult {
 // This file reaches ConnectionManager's and SendspinClient's private state
 // directly: tests/CMakeLists.txt compiles this one translation unit with
 // -fno-access-control so the production headers need no test friend
-// declarations. Route every such access through a fixture helper below (each
-// documents why the seam exists) rather than touching privates inline in
-// tests, so the private surface this harness depends on stays auditable in
-// one place.
+// declarations. Every test plays the protocol task on the test thread
+// (SendspinClient::protocol_task_ stopped, its protocol_tick() run by pump()).
+// A test that hands a server pairing message to the client reaches
+// SendspinClient::connection_manager_ inline, to call the public
+// on_pairing_message() or on_pair_abort() as process_json_message() does on
+// the protocol task. Access
+// shared by several tests goes through a fixture helper below, which names the
+// member it reaches and why; a test reaching anything else names it in its own
+// comment.
 // ============================================================================
 
 class PairingStateMachineTest : public ::testing::Test {
@@ -416,7 +425,7 @@ protected:
     void SetUp() override {
         // The harness defaults to a device able to emit a dynamic pairing code (spec "PAKE"'s
         // pairing-method admissibility check in ConnectionManager::on_server_activate() mirrors
-        // build_hello_message()'s gating exactly). Tests that need a different capability shape
+        // build_client_hello()'s gating exactly). Tests that need a different capability shape
         // call init_client() again.
         this->init_client(/*pairing_code_emission_supported=*/true);
     }
@@ -483,7 +492,9 @@ protected:
     }
 
     /// Pumps until `conn`'s time burst has a client/time frame in flight. Unbounded: a burst that
-    /// stopped sending hangs here and the suite watchdog names the test.
+    /// stopped sending hangs here and the suite watchdog names the test. Reads
+    /// SendspinConnection::time_frame_tag_ (protected), where the frame in flight shows, since
+    /// the send itself fails without a Noise session.
     void pump_until_time_frame(FakeConnection* conn) {
         while (conn->time_frame_tag_ == 0) {
             this->pump();
@@ -493,7 +504,10 @@ protected:
 
     /// Admits `conn` the way the promotion does, owning the roles its activation made active. A
     /// connection already in the admitted slot is displaced without a teardown; the fixture keeps
-    /// its own reference to every connection it injected.
+    /// its own reference to every connection it injected. Reached, since the harness has no
+    /// nursery handshake to promote through: ConnectionManager::admitted_ and
+    /// install_admitted(), the promotion's own steps, and SendspinConnection's protected
+    /// last_receive_time_us_.
     void admit(const std::shared_ptr<FakeConnection>& conn) {
         for (auto& entry : this->client_->connection_manager_->admitted_) {
             if (entry.conn != nullptr) {
@@ -502,8 +516,7 @@ protected:
             }
         }
         conn->time_burst().configure(SendspinClientConfig{}.time_burst_size,
-                                     SendspinClientConfig{}.time_burst_interval_ms,
-                                     SendspinClientConfig{}.time_burst_response_timeout_ms);
+                                     SendspinClientConfig{}.time_burst_interval_ms);
         // Fresh inbound traffic, so the liveness watchdog reads the connection as live.
         conn->last_receive_time_us_.store(static_cast<uint32_t>(platform_time_us()),
                                           std::memory_order_relaxed);
@@ -524,7 +537,8 @@ protected:
         const std::string& server_id, SendspinPairMethod method,
         SendspinPairingCodeFormat format = SendspinPairingCodeFormat::DIGITS) {
         auto conn = std::make_shared<FakeConnection>();
-        conn->set_noise_handshake_result(server_id, PskCategory::SENTINEL, /*psk_id=*/"");
+        conn->set_noise_handshake_result(id_text(server_id), PskCategory::SENTINEL,
+                                         /*psk_id=*/IdText{});
         conn->apply_server_activate({SendspinActivity::PAIRING}, std::nullopt, method,
                                     method == SendspinPairMethod::DYNAMIC_PAIRING_CODE
                                         ? std::optional<SendspinPairingCodeFormat>(format)
@@ -543,7 +557,8 @@ protected:
     /// exercised end to end (not bypassed through the handle_enter_pairing() seam).
     FakeConnection* inject_provisional_current_connection(const std::string& server_id) {
         auto conn = std::make_shared<FakeConnection>();
-        conn->set_noise_handshake_result(server_id, PskCategory::SENTINEL, /*psk_id=*/"");
+        conn->set_noise_handshake_result(id_text(server_id), PskCategory::SENTINEL,
+                                         /*psk_id=*/IdText{});
         FakeConnection* raw = conn.get();
         this->injected_conn_ = conn;
         this->admit(conn);
@@ -551,15 +566,15 @@ protected:
     }
 
     /// Drive handle_enter_pairing() for the injected current connection via the same call
-    /// ConnectionManager::on_server_activate() makes for a first pairing activate. Called
-    /// directly (through the private-access seam) rather than replaying the full
+    /// ConnectionManager::on_server_activate() makes for a first pairing activate. Reaches the
+    /// private handle_enter_pairing() directly rather than replaying the full
     /// activate-arbitration path, since arbitration itself is exercised by test_admission.cpp and
     /// is not the subject of this harness.
     ///
     /// Production bumps pairing_index at the point a pairing server/activate is RECEIVED
     /// (ConnectionManager::on_server_activate(), before the admissibility gate), not
     /// inside handle_enter_pairing() itself: pairing_index must reflect every received activate,
-    /// not only ones that reach this seam. This seam skips that loop entirely, so it must bump
+    /// not only ones that reach this helper. This helper skips that loop entirely, so it must bump
     /// here to stand in for "a pairing server/activate was just received for this connection",
     /// matching what every real caller of handle_enter_pairing() already observes.
     void enter_pairing(SendspinConnection* conn) {
@@ -591,25 +606,26 @@ protected:
         this->client_->flush_pending_persistence();
     }
 
-    /// Returns the primary admitted connection (nullptr once dropped), through the
-    /// private-access seam. Unlike injected_conn_, this reflects whether the connection is still
+    /// Returns the primary admitted connection (nullptr once dropped), reaching the manager
+    /// directly. Unlike injected_conn_, this reflects whether the connection is still
     /// actually managed, not just whether the fixture's own reference is still alive.
     SendspinConnection* current_connection() {
         AdmittedEntry* primary = this->client_->connection_manager_->primary();
         return primary != nullptr ? primary->conn.get() : nullptr;
     }
 
-    /// Drive ConnectionManager's real teardown path for `conn`, through the private-access seam.
+    /// Drive ConnectionManager's real teardown path for `conn` (drop_connection(), private): the
+    /// single teardown every drop goes through, which no public call reaches for one connection.
     void drop_connection(SendspinConnection* conn, SendspinGoodbyeReason goodbye) {
         this->client_->connection_manager_->drop_connection(conn, goodbye);
     }
 
     /// Apply a server/activate on the injected current connection through the real activation
-    /// path, ConnectionManager::on_server_activate() (trust check, apply_server_activate, then
-    /// either the already-admitted branch's leftover-activate handling or
+    /// path, ConnectionManager::on_server_activate() (admissibility check, apply_server_activate,
+    /// then either the already-admitted branch's leftover-activate handling or
     /// on_handshake_complete()): the call process_json_message() makes on the protocol task.
-    void post_activate(std::vector<SendspinActivity> activities,
-                       std::optional<std::vector<std::string>> active_roles,
+    void post_activate(ActivitySet activities,
+                       std::optional<ActiveRoles> active_roles,
                        std::optional<SendspinPairMethod> pairing_method,
                        std::optional<SendspinPairingCodeFormat> pairing_format = std::nullopt) {
         ServerActivateMessage message;
@@ -617,8 +633,7 @@ protected:
         message.active_roles = std::move(active_roles);
         message.pairing_method = pairing_method;
         message.pairing_format = pairing_format;
-        this->client_->connection_manager_->on_server_activate(this->injected_conn_.get(),
-                                                               std::move(message));
+        this->client_->connection_manager_->on_server_activate(this->injected_conn_.get(), message);
     }
 
     /// Put the injected connection into, or out of, the state
@@ -633,7 +648,8 @@ protected:
         conn->first_activate_received_ = !awaiting;
     }
 
-    /// Read the standing pairing-window deadline (0 = closed) through the private-access seam.
+    /// Read the standing pairing-window deadline (0 = closed),
+    /// ConnectionManager::pairing_window_open_until_us_, which no public call reports.
     int64_t window_deadline() {
         return this->client_->connection_manager_->pairing_window_open_until_us_;
     }
@@ -646,13 +662,13 @@ protected:
     /// Deliver the server's server/pair-finalize ack for `conn`, the way
     /// SendspinClient::process_json_message()'s SERVER_PAIR_FINALIZE handler does on the protocol
     /// task: commit the pending record and queue the pairing-succeeded note. Routed through
-    /// the private-access seam rather than a fake transport, since this harness never installs a
-    /// real Noise session to decrypt a frame through.
+    /// record_store_ rather than a fake transport, since this harness never installs a real
+    /// Noise session to decrypt a frame through.
     void deliver_pair_finalize_ack(FakeConnection* conn) {
         auto record = conn->take_pending_pairing_record();
         ASSERT_TRUE(record.has_value()) << "no record was staged for the ack to commit";
         ASSERT_TRUE(this->client_->record_store_->store_record_superseding(
-            std::move(record.value()),
+            record.value(),
             this->client_->connection_manager_->open_connection_psk_ids()));
         this->client_->connection_manager_->on_pairing_succeeded(conn);
         conn->note_pairing_finalize_ack();
@@ -660,25 +676,32 @@ protected:
     }
 
     /// Read the connection the open window is bound to (nullptr until it admits its first
-    /// attempt), through the private-access seam.
+    /// attempt), ConnectionManager::pairing_window_conn_, which no public call reports.
     const SendspinConnection* window_connection() {
         return this->client_->connection_manager_->pairing_window_conn_;
     }
 
-    /// Read the window's failed-attempt count, through the private-access seam.
+    /// Read the window's failed-attempt count
+    /// (ConnectionManager::pairing_window_failed_attempts_), which no public call reports.
     uint32_t window_failed_attempts() {
         return this->client_->connection_manager_->pairing_window_failed_attempts_;
     }
 
+    /// The client's RecordStore (SendspinClient::record_store_, private), whose records no
+    /// public call lists.
     RecordStore& record_store() { return *this->client_->record_store_; }
 
     /// Return the `locations` array on the client/hello descriptor for `method`, or nullopt when
     /// the descriptor omits the hint. Fails the calling test if the method is not advertised at
-    /// all. build_hello_message() is private; this is the -fno-access-control seam for it.
+    /// all. Reaches the private build_client_hello() directly.
     std::optional<std::vector<std::string>> hello_locations(const char* method) {
         JsonDocument doc;
         JsonObject root;
-        EXPECT_TRUE(parse_json(this->client_->build_hello_message(), doc, root));
+        ClientHelloMessage hello;
+        this->client_->build_client_hello(hello);
+        EXPECT_TRUE(parse_json(
+            built_text([&](JsonDocument& message) { build_client_hello_message(&hello, message); }),
+            doc, root));
         JsonVariantConst desc = root["payload"]["supported_pair_methods"][method];
         if (!desc.isUnbound()) {
             if (desc["locations"].isUnbound()) {
@@ -742,10 +765,11 @@ protected:
         if (conn->pairing_session().format == SendspinPairingCodeFormat::QR_CODE) {
             auto code = pairing_code_qr_bytes(digest.value());
             out.prs.assign(code.begin(), code.end());
-            out.emitted = format_pairing_code_token(code);
+            out.emitted = std::string(format_pairing_code_token(code).view());
         } else {
-            out.emitted = pairing_code_digits(digest.value());
-            out.prs = pairing_code_digits_prs(out.emitted);
+            out.emitted = std::string(pairing_code_digits(digest.value()).view());
+            const auto prs = pairing_code_digits_prs(out.emitted);
+            out.prs.assign(prs.begin(), prs.end());
         }
 
         ServerPairingMessage pair_init_event;
@@ -802,7 +826,7 @@ protected:
     }
 
     /// Read ConnectionManager::pairing_rounds_since_verified_kc_, the count the dynamic-code
-    /// round limit is measured against (pairing.md "Rounds"), through the private-access seam.
+    /// round limit is measured against (pairing.md "Rounds"), which no public call reports.
     uint32_t rounds_since_verified_kc() {
         return this->client_->connection_manager_->pairing_rounds_since_verified_kc_;
     }
@@ -1046,7 +1070,8 @@ TEST_F(PairingStateMachineTest, DynamicCodeQrFormatHappyPath) {
 
     // The server derives the same 24 bytes and runs CPace over them, not over the token text.
     EXPECT_EQ(display.prs.size(), QR_PAIRING_CODE_SIZE);
-    EXPECT_NE(display.prs, pairing_code_digits_prs(emitted))
+    const auto token_bytes = pairing_code_digits_prs(emitted);
+    EXPECT_NE(display.prs, std::vector<uint8_t>(token_bytes.begin(), token_bytes.end()))
         << "the token's characters are not the PRS";
     ServerStandIn server;
     ASSERT_TRUE(server.start(display.prs, display.handshake_hash));
@@ -1099,6 +1124,10 @@ TEST_F(PairingStateMachineTest, AbortAfterConfirmDoesNotReclearAlreadyWithdrawnC
         << "on_clear_pairing_code must not fire twice for one pairing attempt";
     EXPECT_TRUE(this->listener_.fired(PairingEventKind::FAILED));
     EXPECT_EQ(this->listener_.last_failed_reason(), SendspinPairAbortReason::USER_CANCELLED);
+    // The failure names the server whose attempt it was.
+    const std::string server_id(this->injected_conn_->get_server_id().view());
+    ASSERT_FALSE(server_id.empty());
+    EXPECT_EQ(this->listener_.last_failed_server_id(), server_id);
 }
 
 // ============================================================================
@@ -1251,12 +1280,74 @@ TEST_F(PairingStateMachineTest, StandingRoundLimitHoldsTheNextAttemptForAGesture
     EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
 }
 
+TEST_F(PairingStateMachineTest, OnlyAGestureThatReleasesAnAttemptResetsTheRoundCount) {
+    // pairing.md "Rounds": only a gesture that releases held-back attempts resets the count.
+    // Two rounds short of the limit, a gesture before the attempt and one in the round that
+    // reaches the limit each leave the count, so round 2's failure ends the attempt.
+    this->set_rounds_since_verified_kc(18);
+    this->client_->confirm_pairing_window();
+    this->pump();
+    FakeConnection* conn = this->enter_dynamic_code_pairing("server-dyn-gesture-mid-attempt");
+    ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
+
+    CodeEmissionResult display;
+    ASSERT_NO_FATAL_FAILURE(this->drive_to_code_emitted(conn, /*nonce_a_seed=*/6, display));
+    ASSERT_NO_FATAL_FAILURE(this->drive_failed_round(conn, display, /*round=*/1));
+    ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-retry");
+
+    this->send_retry_round_pair_init();
+    this->client_->confirm_pairing_window();
+    this->pump();
+    ASSERT_NO_FATAL_FAILURE(this->drive_failed_round(conn, display, /*round=*/2));
+    EXPECT_EQ(last_pair_abort_reason(conn->sent_text_), "pairing_code_mismatch")
+        << "a gesture during the attempt must not buy it rounds past the limit";
+    EXPECT_EQ(this->rounds_since_verified_kc(), 20u);
+
+    // The window those gestures opened is still within its lifetime, yet the limit holds the
+    // next attempt back for a gesture of its own.
+    conn->sent_text_.clear();
+    this->enter_pairing(conn);
+    this->pump();
+    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-pending");
+    EXPECT_FALSE(any_frame_of_type(conn->sent_text_, "client/pair-init"));
+
+    this->client_->confirm_pairing_window();
+    this->pump();
+    EXPECT_EQ(this->rounds_since_verified_kc(), 0u)
+        << "control: the gesture that releases the held-back attempt resets the count";
+    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
+}
+
+TEST_F(PairingStateMachineTest, GestureAtTheLimitWithAnIdleConnectionResetsTheRoundCount) {
+    // An admitted connection whose attempt has ended is not one under way, so a gesture made
+    // before the next activation clears the standing limit and that attempt starts unprompted.
+    FakeConnection* conn = this->enter_dynamic_code_pairing("server-dyn-gesture-idle");
+    CodeEmissionResult display;
+    ASSERT_NO_FATAL_FAILURE(this->drive_to_code_emitted(conn, /*nonce_a_seed=*/7, display));
+    this->set_rounds_since_verified_kc(20);
+    ASSERT_NO_FATAL_FAILURE(this->drive_failed_round(conn, display, /*round=*/1));
+    ASSERT_FALSE(conn->is_pairing_in_progress());
+
+    this->client_->confirm_pairing_window();
+    this->pump();
+    EXPECT_EQ(this->rounds_since_verified_kc(), 0u);
+
+    conn->sent_text_.clear();
+    this->listener_.events_.clear();
+    this->enter_pairing(conn);
+    this->pump();
+    EXPECT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
+    EXPECT_FALSE(any_frame_of_type(conn->sent_text_, "client/pair-pending"));
+    EXPECT_FALSE(this->listener_.fired(PairingEventKind::OPEN_WINDOW));
+}
+
 // ============================================================================
 // pairing.md "Entering and leaving pairing": pairing runs alongside playback, so a declared
 // 'pairing' activity suppresses nothing. Traffic keeps flowing across an attempt and across the
 // retry window between a local abort and the server's next server/activate.
 // ============================================================================
 
+// Reads and clears time_frame_tag_ so each wait sees a fresh send rather than the last one.
 TEST_F(PairingStateMachineTest, TrafficContinuesWhileActivitiesDeclarePairing) {
     FakeConnection* conn = this->enter_dynamic_code_pairing("server-dyn-suppress");
 
@@ -1289,15 +1380,15 @@ TEST_F(PairingStateMachineTest, TrafficContinuesWhileActivitiesDeclarePairing) {
     conn->set_server_hello_received(true);
     ASSERT_TRUE(conn->is_operational());
 
-    // A fresh SendspinTimeBurst starts its first burst immediately (last_burst_complete_time_
-    // defaults to 0, so the inter-burst wait is trivially satisfied), so any tick that reaches
-    // the connection's time_burst().loop() sends. The connection still declares 'pairing', which
+    // A fresh SendspinTimeBurst starts its first burst immediately (next_burst_due_time_ starts
+    // at 0, due on any clock reading), so any tick that reaches the connection's
+    // time_burst().loop() sends. The connection still declares 'pairing', which
     // must not stop it: a player keeps its timeline across an attempt and can only do that with a
     // converging filter.
     //
     // Without a Noise session the send itself fails, but send_time_message() records the frame in
     // flight before sending, so a nonzero tag shows the burst reached the send. An unsent message
-    // counts as timed out, so the burst then waits out its interval; each wait below resets it to
+    // counts as unanswered, so the burst then waits out its interval; each wait below resets it to
     // make it due at once, and the suite watchdog names a burst that never sends.
     ASSERT_EQ(conn->time_frame_tag_, 0U);
     conn->time_burst().reset();
@@ -1310,7 +1401,7 @@ TEST_F(PairingStateMachineTest, TrafficContinuesWhileActivitiesDeclarePairing) {
         << "client/state must keep flowing while activities declare pairing";
 
     // The activate that leaves pairing changes nothing about any of this.
-    this->post_activate({}, std::vector<std::string>{}, std::nullopt);
+    this->post_activate({}, ActiveRoles{}, std::nullopt);
     this->pump();
     ASSERT_FALSE(conn->has_activity(SendspinActivity::PAIRING));
     conn->time_frame_tag_ = 0;
@@ -1546,7 +1637,8 @@ TEST_F(PairingStateMachineTest, RetryRoundServerPairInitCarryingNonceClosesSilen
 // ConnectionManager::handle_pairing_message: no pair/abort and no client/goodbye, yet the
 // transport of the inbound connection is still closed, unless it is already gone. The control is
 // a drop that does send a goodbye (a received pair/abort concurrent_attempt), which closes through
-// disconnect() instead.
+// disconnect() instead. The gone transport is FakeConnection::connected_ (private to the fake)
+// set false, the state is_connected() reports.
 TEST_F(PairingStateMachineTest, DynamicCodeMalformedFrameDuringSessionClosesSilently) {
     struct Row {
         const char* name;
@@ -1595,6 +1687,68 @@ TEST_F(PairingStateMachineTest, DynamicCodeMalformedFrameDuringSessionClosesSile
         EXPECT_EQ(conn->pairing_session().step, SendspinConnection::PairingStep::IDLE)
             << "clear_pairing_state() must have reset the pairing session (persists nothing)";
         EXPECT_EQ(this->listener_.count(PairingEventKind::FAILED), failed_before + 1);
+    }
+}
+
+// A malformed message of any type (messaging.md "Binary Message ID Structure") closes the
+// connection silently; one that ends a pairing attempt reports it as UNKNOWN. Controls: with no
+// attempt, or after the server acked pair-finalize (the attempt already ended at on_paired), the
+// close reports none. Reaches SendspinClient::process_json_message() and json_arena_ (private) to
+// hand the client a malformed body as process_inbound() does, arena reset first.
+TEST_F(PairingStateMachineTest, AMalformedMessageEndsThePairingAttemptItCloses) {
+    struct Row {
+        const char* name;
+        const char* server_id;
+        bool attempt;
+        bool finalized;
+        int expected_failed;
+    };
+    // The aborting row runs last, so no earlier row's attempt is charged to the window.
+    const Row rows[] = {
+        {"Control: no attempt", "server-malformed-idle", false, false, 0},
+        {"Control: finalized", "server-malformed-finalized", true, true, 0},
+        {"attempt in progress", "server-malformed-attempt", true, false, 1},
+    };
+    const std::string code = "13572468";
+    this->configure_static_pairing_code(code);
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        FakeConnection* conn =
+            this->inject_current_connection(row.server_id, SendspinPairMethod::STATIC_PAIRING_CODE);
+        if (row.attempt) {
+            this->enter_pairing(conn);
+            this->pump();
+            this->client_->confirm_pairing_window();
+            this->pump();
+            ASSERT_EQ(last_frame_type(conn->sent_text_), "client/pair-init");
+        }
+        if (row.finalized) {
+            ServerStandIn server;
+            ASSERT_TRUE(server.start(pairing_code_digits_prs(code),
+                                     conn->pairing_session().handshake_hash));
+            std::array<uint8_t, CPACE_TAG_SIZE> server_kc{};
+            ASSERT_NO_FATAL_FAILURE(this->drive_pair_auth(conn, server, server_kc));
+            this->send_pair_confirm(server_kc);
+            ASSERT_NO_FATAL_FAILURE(this->deliver_pair_finalize_ack(conn));
+            ASSERT_TRUE(conn->is_pairing_in_progress());
+        }
+        const size_t frames_before = conn->sent_text_.size();
+        const int failed_before = this->listener_.count(PairingEventKind::FAILED);
+
+        this->client_->json_arena_->reset();
+        this->client_->process_json_message(*conn, "[]", 2, platform_time_us());
+        this->pump();
+
+        EXPECT_EQ(conn->sent_text_.size(), frames_before) << "the close sends nothing";
+        // Closed silently; a connection the close leaves in its slot has its detached transport
+        // closed again by the tick.
+        EXPECT_EQ(conn->disconnect_count_, 0);
+        EXPECT_GE(conn->close_transport_now_count_, 1);
+        EXPECT_EQ(this->listener_.count(PairingEventKind::FAILED),
+                  failed_before + row.expected_failed);
+        if (row.expected_failed > 0) {
+            EXPECT_EQ(this->listener_.last_failed_reason(), SendspinPairAbortReason::UNKNOWN);
+        }
     }
 }
 
@@ -2057,13 +2211,13 @@ TEST_F(PairingStateMachineTest, SubsequentActivateEntersPairingForEitherCodeMeth
         const int windows_before = this->listener_.count(PairingEventKind::OPEN_WINDOW);
 
         // First activate: empty activities -> connection goes operational, no pairing.
-        this->post_activate({}, std::vector<std::string>{}, std::nullopt);
+        this->post_activate({}, ActiveRoles{}, std::nullopt);
         this->pump();
         EXPECT_EQ(this->listener_.count(PairingEventKind::STARTED), started_before);
         EXPECT_TRUE(conn->sent_text_.empty());
 
         // Subsequent activate declaring [pairing] -> must enter pairing.
-        this->post_activate({SendspinActivity::PAIRING}, std::vector<std::string>{}, row.method,
+        this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{}, row.method,
                             row.format);
         this->pump();
 
@@ -2090,7 +2244,8 @@ TEST_F(PairingStateMachineTest, SubsequentActivateEntersPairingForEitherCodeMeth
 // The client checks the emission format on receipt of the ACTIVATION (server/pair-init carries
 // only nonce_A): a format the client does not offer, or none at all on a dynamic_pairing_code
 // activation, is answered with pair/abort(method_not_supported), leaving the connection open
-// (messaging.md "server/activate").
+// (messaging.md "server/activate"). Edits SendspinClient::config_ (private) in place to offer
+// digits alone, a shape the fixture's builds (both formats or none) do not produce.
 TEST_F(PairingStateMachineTest, UnofferedFormatOnActivationIsRejected) {
     // A device that offers only `digits`, so `qr_code` is a format it does not currently offer.
     this->init_client(/*pairing_code_emission_supported=*/false);
@@ -2101,12 +2256,12 @@ TEST_F(PairingStateMachineTest, UnofferedFormatOnActivationIsRejected) {
     }
     FakeConnection* conn = this->inject_provisional_current_connection("server-badformat");
 
-    this->post_activate({}, std::vector<std::string>{}, std::nullopt);
+    this->post_activate({}, ActiveRoles{}, std::nullopt);
     this->pump();
     ASSERT_TRUE(conn->sent_text_.empty());
 
     // A format this device does not advertise.
-    this->post_activate({SendspinActivity::PAIRING}, std::vector<std::string>{},
+    this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
                         SendspinPairMethod::DYNAMIC_PAIRING_CODE,
                         SendspinPairingCodeFormat::QR_CODE);
     this->pump();
@@ -2118,7 +2273,7 @@ TEST_F(PairingStateMachineTest, UnofferedFormatOnActivationIsRejected) {
     EXPECT_EQ(conn->disconnect_count_, 0) << "the connection must stay open after the abort";
 
     // Missing entirely on a dynamic_pairing_code activation (a required field): also rejected.
-    this->post_activate({SendspinActivity::PAIRING}, std::vector<std::string>{},
+    this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
                         SendspinPairMethod::DYNAMIC_PAIRING_CODE, std::nullopt);
     this->pump();
     ASSERT_EQ(conn->sent_text_.size(), 2u);
@@ -2126,7 +2281,7 @@ TEST_F(PairingStateMachineTest, UnofferedFormatOnActivationIsRejected) {
     EXPECT_FALSE(this->listener_.fired(PairingEventKind::STARTED));
 
     // Control: the format this device does advertise starts the attempt.
-    this->post_activate({SendspinActivity::PAIRING}, std::vector<std::string>{},
+    this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
                         SendspinPairMethod::DYNAMIC_PAIRING_CODE,
                         SendspinPairingCodeFormat::DIGITS);
     this->pump();
@@ -2145,11 +2300,11 @@ TEST_F(PairingStateMachineTest, PairingActivateWithoutMethodIsAborted) {
     this->enable_unpaired_access();
     FakeConnection* conn = this->inject_provisional_current_connection("server-no-method");
 
-    this->post_activate({}, std::vector<std::string>{}, std::nullopt);
+    this->post_activate({}, ActiveRoles{}, std::nullopt);
     this->pump();
     ASSERT_TRUE(conn->sent_text_.empty());
 
-    this->post_activate({SendspinActivity::PAIRING}, std::vector<std::string>{}, std::nullopt);
+    this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{}, std::nullopt);
     this->pump();
 
     EXPECT_FALSE(this->listener_.fired(PairingEventKind::STARTED));
@@ -2160,7 +2315,7 @@ TEST_F(PairingStateMachineTest, PairingActivateWithoutMethodIsAborted) {
     EXPECT_EQ(conn->disconnect_count_, 0) << "the connection must stay open after the abort";
 
     // The same refusal with roles declared beside the pairing activity.
-    const std::vector<std::string> roles{"metadata@v1"};
+    const ActiveRoles roles{"metadata@v1"};
     this->post_activate({SendspinActivity::PAIRING}, roles, std::nullopt);
     this->pump();
     ASSERT_EQ(conn->sent_text_.size(), 2u);
@@ -2184,11 +2339,11 @@ TEST_F(PairingStateMachineTest, UnofferedPairingMethodOnActivationIsRejected) {
     this->init_client(/*pairing_code_emission_supported=*/true);
     FakeConnection* conn = this->inject_provisional_current_connection("server-unoffered-method");
 
-    this->post_activate({}, std::vector<std::string>{}, std::nullopt);
+    this->post_activate({}, ActiveRoles{}, std::nullopt);
     this->pump();
     ASSERT_TRUE(conn->sent_text_.empty());
 
-    this->post_activate({SendspinActivity::PAIRING}, std::vector<std::string>{},
+    this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
                         SendspinPairMethod::STATIC_PAIRING_CODE);
     this->pump();
 
@@ -2200,7 +2355,7 @@ TEST_F(PairingStateMachineTest, UnofferedPairingMethodOnActivationIsRejected) {
 
     // Control: the method this device does offer starts the attempt, so the refusal above is the
     // offer rule and not the gate refusing every pairing activate.
-    this->post_activate({SendspinActivity::PAIRING}, std::vector<std::string>{},
+    this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
                         SendspinPairMethod::DYNAMIC_PAIRING_CODE,
                         SendspinPairingCodeFormat::DIGITS);
     this->pump();
@@ -2413,13 +2568,13 @@ TEST_F(PairingStateMachineTest, LeftoverActivateDiscardsPendingRecordAndPairingS
     ASSERT_TRUE(this->listener_.fired(PairingEventKind::OPEN_WINDOW));
 
     // Simulate the state after client/pair-finalize: a pending pairing record awaiting the ack.
-    SendspinPairingRecord pending;
-    pending.psk_id = "test-psk-id";
+    PairingRecord pending;
+    pending.psk_id = id_text("test-psk-id");
     conn->set_pending_pairing_record(pending);
     conn->pairing_session().attempt_deadline_us = platform_time_us() + 120LL * 1000LL * 1000LL;
 
     // The server leaves pairing without finalizing: activate instead of pair-finalize.
-    this->post_activate({}, std::vector<std::string>{}, std::nullopt);
+    this->post_activate({}, ActiveRoles{}, std::nullopt);
     this->pump();
 
     // Going operational must have discarded the pending record and reset the pairing session.
@@ -2435,7 +2590,10 @@ TEST_F(PairingStateMachineTest, LeftoverActivateDiscardsPendingRecordAndPairingS
 // window prompt its attempt left showing, exactly once, and fires no on_pairing_failed. An open
 // pairing window stays open and bound (pairing.md "Pairing Window"). The control row cancels before
 // anything was shown. A pairing activate after an in-band re-handshake, which clears only the
-// in-progress flag, still dismisses the earlier attempt's prompt before the new one starts.
+// in-progress flag, still dismisses the earlier attempt's prompt before the new one starts. That
+// row sets SendspinConnection's client_hello_sent_ and server_hello_received_ (protected)
+// directly, to recreate the state handle_noise_rehandshake() leaves behind without the Noise
+// transport this harness lacks.
 TEST_F(PairingStateMachineTest, CancellingActivateDismissesThePromptItLeftShowing) {
     struct Row {
         const char* name;
@@ -2503,10 +2661,9 @@ TEST_F(PairingStateMachineTest, CancellingActivateDismissesThePromptItLeftShowin
             conn->set_pairing_in_progress(false);
         }
         if (row.reselect_pairing) {
-            this->post_activate({SendspinActivity::PAIRING}, std::vector<std::string>{},
-                                row.method);
+            this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{}, row.method);
         } else {
-            this->post_activate({}, std::vector<std::string>{}, std::nullopt);
+            this->post_activate({}, ActiveRoles{}, std::nullopt);
         }
         this->pump();
 
@@ -2566,7 +2723,7 @@ TEST_F(PairingStateMachineTest, AbortThenRestartReachesTheListenerInOrder) {
         if (row.drain_between) {
             this->pump();
         }
-        this->post_activate({SendspinActivity::PAIRING}, std::vector<std::string>{},
+        this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
                             SendspinPairMethod::STATIC_PAIRING_CODE);
         this->pump();
 
@@ -2613,13 +2770,13 @@ TEST_F(PairingStateMachineTest, PairingIndexIncrementsAcrossRepeatedPairingActiv
 
     // An empty activate first, so the pairing activates that follow are subsequent ones on an
     // already-operational connection (the path a repeat actually takes).
-    this->post_activate({}, std::vector<std::string>{}, std::nullopt);
+    this->post_activate({}, ActiveRoles{}, std::nullopt);
     this->pump();
     ASSERT_TRUE(conn->sent_text_.empty());
     EXPECT_EQ(conn->get_pairing_index(), 0u) << "a non-pairing activate must not count";
 
     for (uint32_t expected = 1; expected <= 3; ++expected) {
-        this->post_activate({SendspinActivity::PAIRING}, std::vector<std::string>{},
+        this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
                             SendspinPairMethod::DYNAMIC_PAIRING_CODE,
                             SendspinPairingCodeFormat::DIGITS);
         this->pump();
@@ -2653,7 +2810,7 @@ TEST_F(PairingStateMachineTest, RejectedActivateStillCountsTowardPairingIndex) {
     // becomes true), no pairing. Needed so the next two activates are genuinely "subsequent" and
     // take the same real arbitration path SubsequentActivateEntersStaticCodePairing exercises,
     // rather than the nursery-promotion path (which this lightweight harness does not model).
-    this->post_activate({}, std::vector<std::string>{}, std::nullopt);
+    this->post_activate({}, ActiveRoles{}, std::nullopt);
     this->pump();
     EXPECT_TRUE(conn->sent_text_.empty());
 
@@ -2661,7 +2818,7 @@ TEST_F(PairingStateMachineTest, RejectedActivateStillCountsTowardPairingIndex) {
     // (PskCategory::SENTINEL, not PAIRING), so category_ok fails and the admissibility gate rejects
     // it with pair/abort(method_not_supported) and leaves the connection open, WITHOUT ever
     // reaching handle_enter_pairing(). The counter must still have advanced to 1.
-    this->post_activate({SendspinActivity::PAIRING}, std::vector<std::string>{},
+    this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
                         SendspinPairMethod::PAIRING_PSK);
     this->pump();
     EXPECT_EQ(last_pair_abort_reason(conn->sent_text_), "method_not_supported");
@@ -2675,7 +2832,7 @@ TEST_F(PairingStateMachineTest, RejectedActivateStillCountsTowardPairingIndex) {
     // dynamic method does not require a Pairing-category PSK; offered: an out-channel and a
     // format are configured). Must proceed into pairing and its client/pair-init must carry
     // pairing_index == 2: BOTH the rejected and the accepted activate counted.
-    this->post_activate({SendspinActivity::PAIRING}, std::vector<std::string>{},
+    this->post_activate({SendspinActivity::PAIRING}, ActiveRoles{},
                         SendspinPairMethod::DYNAMIC_PAIRING_CODE,
                         SendspinPairingCodeFormat::DIGITS);
     this->pump();
@@ -2900,13 +3057,13 @@ TEST_F(PairingStateMachineTest, FinalizedPairingIsNotEvictedByRankZeroLastPlayba
     // landed, so get_activities() still reports [PAIRING].
     current->note_pairing_finalize_ack();
     ASSERT_TRUE(current->is_pairing_finalized());
-    ASSERT_EQ(current->get_activities().size(), 1u);
+    ASSERT_EQ(current->get_activities(), ActivitySet{SendspinActivity::PAIRING});
 
     // A rank-0 peer (no activities) whose server_id is the last playback server: exactly the
     // inputs admission rule 5 keys on.
     auto newcomer = std::make_shared<FakeConnection>();
-    newcomer->set_noise_handshake_result("old-playback-server", PskCategory::SENTINEL,
-                                         /*psk_id=*/"");
+    newcomer->set_noise_handshake_result(id_text("old-playback-server"), PskCategory::SENTINEL,
+                                         /*psk_id=*/IdText{});
     newcomer->apply_server_activate({}, std::nullopt, std::nullopt, std::nullopt);
 
     EXPECT_FALSE(this->would_switch_to(current, newcomer.get(), "old-playback-server"))
@@ -2915,7 +3072,8 @@ TEST_F(PairingStateMachineTest, FinalizedPairingIsNotEvictedByRankZeroLastPlayba
 
     // The shield really is suppressed though: a rank-2 playback peer wins.
     auto playback = std::make_shared<FakeConnection>();
-    playback->set_noise_handshake_result("playback-server", PskCategory::SENTINEL, /*psk_id=*/"");
+    playback->set_noise_handshake_result(id_text("playback-server"), PskCategory::SENTINEL,
+                                         /*psk_id=*/IdText{});
     playback->apply_server_activate({SendspinActivity::PLAYBACK}, std::nullopt, std::nullopt,
                                     std::nullopt);
     EXPECT_TRUE(this->would_switch_to(current, playback.get(), "old-playback-server"))

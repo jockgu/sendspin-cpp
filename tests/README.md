@@ -59,8 +59,8 @@ a watchdog report rather than a flaky elapsed-time assertion.
 Each `test_*.cpp` file covers one unit of cross-platform logic:
 
 - `test_protocol.cpp`: wire-protocol parsing/formatting: enum round-trips, message dispatch, the
-  full-state metadata/color objects, and the hand-rolled `client/time` formatter checked against
-  `snprintf`.
+  full-state metadata/color objects, the metadata text caps and kept fields, and the hand-rolled
+  `client/time` formatter checked against `snprintf`.
 - `test_json_arena.cpp`: `SendspinArenaAllocator` wipes every byte its own buffer gives up
   when a block is freed, shrunk or moved (the wipe of a freed heap fallback block cannot be
   read back and is a named gap); a parse released through `ParsedJsonMessage` leaves only its
@@ -74,7 +74,9 @@ Each `test_*.cpp` file covers one unit of cross-platform logic:
   and swap.
 - `test_fixed_block_pool.cpp`: `FixedBlockPool` claims each block once until released, also
   under concurrent claims.
-- `test_inbox.cpp`: `Inbox`/`InboxSlot` topic bits, event ring ordering, and slot binding.
+- `test_inbox.cpp`: `Inbox`/`InboxSlot` topic bits, event ring ordering, slot binding, the
+  `GenerationSlot` generation rules, and the `ScheduledStateSlot` decision table, generation
+  rules and a drain that decides with the Inbox mutex free.
 - `test_shared_ring_buffer.cpp`: the host `SharedRingBuffer`: ring-order reclamation under
   out-of-order returns, no-split wrap placement, the full-ring acquire policies, completion
   order, and concurrent producers.
@@ -86,16 +88,23 @@ Each `test_*.cpp` file covers one unit of cross-platform logic:
 - `test_protocol_task.cpp`: `ProtocolTask`'s command queue (order, the consumer burst and the
   reserved accept slots), the latest-state slot, the lifecycle-request slot's wake and its
   hand-off at stop, the wakes, and stop/restart.
+- `test_yield_window.cpp`: when a unit of work waits out a yield window, which receives count as
+  back to back, and how long a thread stays busy before it yields.
 - `test_player_role.cpp`: the player's `client/state` timing parameters and the
   supported-format validation, driven through the role's `Impl` without a server, and its
   inbound ring hand-off: a chunk decoded in place, per-role quotas, the stream/clear marker,
   and the recall after a teardown.
+- `test_controller_role.cpp`: the controller role's `Impl` filling its public state, every
+  field and the supported-commands list, from a parsed one.
 - `test_decoder.cpp`: `SendspinDecoder` chunk decoding per codec (multi-frame FLAC, PCM at the
   spec maximum, an Opus packet longer than the estimate) and the sync task's whole-chunk decode.
-- `test_visualizer_role.cpp`: `decode_visualizer_message()` and the visualizer role's
-  negotiation and dispatch, a frame handed to the drain thread whole (in place or copied), when
-  a frame is delivered or dropped, the stream boundaries that make listed frames stale, and the
-  recall after a teardown.
+- `test_visualizer_role.cpp`: `decode_visualizer_message()` and the visualizer role's negotiation
+  and dispatch, the stream each `stream/start` reports and the starts that fold into a later one,
+  the held events a teardown overtakes, the spectrum bins `start()` reserves, a frame handed to
+  the drain thread whole (in place or copied) and fitted to the stream it arrived in, when a frame
+  is delivered or dropped, the stream boundaries that make listed frames stale, the stream events
+  a frame waits for (across the ordinal's wrap, and for an event dropped for want of room), a
+  `stream/start` that updates the running stream in place, and the recall after a teardown.
 - `test_artwork_role.cpp`: the artwork role's `Impl` driven directly: announce/part/cancel
   transfers and the messages and sequences that close the connection, the per-channel image cap,
   the inbound ring hand-off (item order, markers, the stale-stamp discard), decode thread, slot
@@ -109,16 +118,30 @@ Each `test_*.cpp` file covers one unit of cross-platform logic:
   pairing over the pairing PSK, `server/unpair`, pre-admission traffic, role dispatch by
   ownership, `client/leave` gating, the `client/state` role-object rules, the combined
   `['playback','pairing']` activate, the re-prove watchdog, the liveness tick and the arrival
-  stamp it reads, persistence written from the main loop, and controller command validation.
+  stamp it reads, persistence written from the main loop, controller command validation, and the
+  metadata fields the listener is handed.
 - `test_client_lifecycle.cpp`: `start()`/`stop()`/restart: goodbyes, clear callbacks delivered
-  inside `stop()`, re-entrancy from callbacks, role start rollback, accepts refused at `stop()`,
-  the command queue's refusals and the lifecycle requests it never refuses, the protocol task's
-  next deadline, the teardown reorder guarantee for every role with main-loop state, stream
-  starts acknowledged by number, the high-performance grant, the time filter slot, and the
-  inbound ring's size.
+  inside `stop()`, what a callback inside `stop()` sees, role start rollback, accepts refused at
+  `stop()`, the command queue's refusals and the lifecycle requests it never refuses, the protocol
+  task's next deadline, the teardown reorder guarantee for every role with main-loop state, stream
+  starts acknowledged by number, the visualizer's stream callbacks ordered against its frames, the
+  high-performance grant, the time filter slot, the
+  inbound ring's size, the pairing callbacks in each listener form, and the metadata role's
+  scheduled-state slot, whose three text blocks carry every state to the listener in order.
 - `test_client_teardown.cpp`: destroying a running client joins every threaded role.
 - `test_role_deactivation.cpp`: a later `server/activate` that removes a role: output stopped,
   buffers and state dropped, the roles it keeps left alone, and a removed role added back.
+- `test_allocations.cpp`: how many times the library calls `operator new` from a connection's accept
+  to its admission, from `connect_to()` to admission, for a `client/state`, for a time burst, for a
+  controller `server/state`, for `group/update`, for metadata `server/state` (a first state, a
+  second, a scheduled one and one without text), for the `stream/*` messages, for the sync task's
+  first FLAC codec header, for a FLAC `stream/start` the player takes, for one that changes the
+  running stream's sample rate, for a `stream/start` section the connection's roles do not take,
+  for the first spectrum frame, and through the record flush that follows each of a playback
+  handoff to another paired server, a `server/unpair`, a `pairing_psk` pairing and a dynamic
+  pairing code pairing in each emission format. It replaces the global allocation functions, so it
+  builds into its own binary, `sendspin_alloc_tests`, which building `sendspin_tests` also builds.
+  Run it with `SENDSPIN_ALLOC_REPORT=1` to print each allocation grouped by call site.
 - `test_crypto.cpp`, `test_cpace.cpp`, `test_pairing_code.cpp`, `test_psk_wrap.cpp`,
   `test_pairing_token.cpp`, `test_noise_transport.cpp`, `test_noise_rehandshake.cpp`,
   `test_admission.cpp`, `test_record_store.cpp`, `test_dynamic_pairing_code.cpp`,

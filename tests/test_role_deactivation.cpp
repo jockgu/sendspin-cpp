@@ -16,13 +16,14 @@
 /// activation that removes a role stops that role's output and clears its buffers, and discards a
 /// removed state role's current state and pending scheduled update. Roles the activation leaves
 /// active keep streaming untouched, an activation that moves no role changes nothing, and a role
-/// that is added back works again.
+/// that is added back works again. The player and visualizer streams also follow the 'playback'
+/// activity, which a later activation may drop while keeping the roles.
 ///
 /// The client is driven on loopback ports like test_client_lifecycle.cpp: a FakeEncryptedServer
 /// plays the Sendspin server over the real Noise transport, the test thread pumps client.loop(),
 /// and each later activation is sent as a plain application message.
 
-#include "artwork_role_impl.h"  // In-flight transfer state after a removal; private, see CMakeLists
+#include "artwork_role_impl.h"  // In-flight transfer state after a removal
 #include "color_role_impl.h"     // Held scheduled palette after a removal
 #include "controller_role_impl.h"  // Seeded supported-commands mask for the inactive-role send gate
 #include "crypto/constants.h"
@@ -56,6 +57,12 @@
 
 using namespace sendspin;  // NOLINT(google-build-using-namespace): test-local convenience
 
+// Private access. Most tests read what a removed role left behind, or stage what no public call
+// can, through the role's impl_. Four read the player's sync task (impl_->sync_task) for
+// SyncTask::is_running(), since no callback reports whether it left the stream, and the two
+// queued stream/start tests wait on PlayerRole::Impl::inbox, whose topic bits no public call
+// shows.
+
 namespace {
 
 // Distinct ports per test, above the ranges the other lifecycle suites use (test_client_lifecycle
@@ -71,6 +78,9 @@ constexpr uint16_t STALE_START_CONTROL_TEST_PORT = 19038;
 constexpr uint16_t INACTIVE_TRAFFIC_TEST_PORT = 19039;
 constexpr uint16_t VERSION_REPLACED_TEST_PORT = 19040;
 constexpr uint16_t INACTIVE_ROLE_SEND_TEST_PORT = 19085;
+constexpr uint16_t WITHOUT_PLAYBACK_TEST_PORT = 19047;
+constexpr uint16_t PLAYBACK_DROPPED_TEST_PORT = 19048;
+constexpr uint16_t PLAYBACK_DROPPED_AFTER_END_TEST_PORT = 19049;
 
 /// A group/update the protocol task processes after whatever the server sent before it, so its
 /// inbox bit marks those messages as applied.
@@ -254,7 +264,9 @@ TEST(RoleDeactivation, RemovedPlayerStopsTheStreamAndLeavesTheOtherRolesAlone) {
 
 // An activation that drops visualizer@v1 ends its stream: the consumer sees
 // on_visualizer_stream_end(), the buffered frames are flushed, and later frames for the removed
-// role are not delivered. The player, which the same activation keeps, still plays.
+// role are not delivered. The player, which the same activation keeps, still plays. Reached:
+// VisualizerRole::Impl's stream_active and drain_task->inbound, since nothing public shows
+// whether the role still accepts frames or holds buffered ones.
 TEST(RoleDeactivation, RemovedVisualizerEndsTheStreamAndStopsDelivery) {
     CountingPlayerListener player_listener;
     CountingVisualizerListener visualizer_listener;
@@ -306,7 +318,8 @@ TEST(RoleDeactivation, RemovedVisualizerEndsTheStreamAndStopsDelivery) {
 // "Artwork (Binary)" has an artwork stream/end clear the current image and discard the pending
 // one, and the removal applies the same teardown) and drops the transfer that was in flight.
 // Adding the role back gives a working channel again: a whole image announced afterwards decodes,
-// with none of the abandoned bytes in it.
+// with none of the abandoned bytes in it. Reached: ArtworkRole::Impl::transfer and the decode
+// thread's assembly buffers (drain_task's assemblies), since no callback reports either.
 TEST(RoleDeactivation, RemovedArtworkDropsTheInFlightTransferAndClearsTheChannel) {
     constexpr uint32_t IMAGE_BYTES = 64;
     RecordingArtworkListener artwork_listener;
@@ -379,7 +392,10 @@ TEST(RoleDeactivation, RemovedArtworkDropsTheInFlightTransferAndClearsTheChannel
 
 // An activation that drops metadata@v1, color@v1 and controller@v1 discards each role's current
 // state and the scheduled update behind it, and tells the consumer the same way a connection loss
-// does. The player, which the same activation keeps, is not touched.
+// does. The player, which the same activation keeps, is not touched. Reached: the metadata and
+// color Impls' event_state->slot, for the held update and the main loop's copy of its deadline
+// (ScheduledStateSlot::pending_at()), and MetadataRole::Impl::cleanup_generation, to stamp a
+// state handed to the slot (arrive()) with the pre-removal generation.
 TEST(RoleDeactivation, RemovedStateRolesDiscardCurrentAndScheduledState) {
     CountingPlayerListener player_listener;
     RecordingMetadataListener metadata_listener;
@@ -420,8 +436,8 @@ TEST(RoleDeactivation, RemovedStateRolesDiscardCurrentAndScheduledState) {
     ASSERT_TRUE(server->send_app_json(metadata_state_json(scheduled_ts, "Up Next")));
     ASSERT_TRUE(server->send_app_json(color_state_json(scheduled_ts)));
     pump_until(client, [&] {
-        return client.metadata()->impl_->held_state.has_value() &&
-               client.color()->impl_->held_state.has_value();
+        return client.metadata()->impl_->event_state->slot.pending_at().has_value() &&
+               client.color()->impl_->event_state->slot.pending_at().has_value();
     });
     ASSERT_EQ(metadata_listener.updates, 1) << "a scheduled update was applied early";
 
@@ -431,9 +447,13 @@ TEST(RoleDeactivation, RemovedStateRolesDiscardCurrentAndScheduledState) {
                controller_listener.clears == 1;
     });
 
-    EXPECT_FALSE(client.metadata()->impl_->held_state.has_value())
+    // The slot's states and the main loop's copy of the pending deadline alike.
+    const auto holds_scheduled = [](const auto& slot) {
+        return slot.peek().oldest.has_value() || slot.pending_at().has_value();
+    };
+    EXPECT_FALSE(holds_scheduled(client.metadata()->impl_->event_state->slot))
         << "the removed metadata role kept its scheduled update";
-    EXPECT_FALSE(client.color()->impl_->held_state.has_value())
+    EXPECT_FALSE(holds_scheduled(client.color()->impl_->event_state->slot))
         << "the removed color role kept its scheduled update";
     EXPECT_EQ(client.metadata()->get_track_duration_ms(), 0U);
     EXPECT_EQ(client.metadata()->get_track_progress_ms(), 0U);
@@ -450,25 +470,24 @@ TEST(RoleDeactivation, RemovedStateRolesDiscardCurrentAndScheduledState) {
     stream_audio_until(client, *server, player_listener, 1);
 
     // A state stamped with the pre-removal generation, the payload a drain takes on the far side
-    // of the removal, is discarded at the drain: writing the role's slot with that stamp forces
-    // the interleaving rather than racing for it.
-    ServerMetadataStateObject overtaken;
-    overtaken.timestamp = 1;
-    overtaken.title = "Overtaken By The Removal";
-    client.metadata()->impl_->event_state->slot.write(
-        PendingMetadataStates{.oldest = std::move(overtaken)}, metadata_generation);
+    // of the removal, is discarded at the drain: handing the role's slot a state with that stamp
+    // forces the interleaving rather than racing for it.
+    MetadataRole::Impl& metadata_impl = *client.metadata()->impl_;
+    const auto hand_over_stamped = [&metadata_impl](uint32_t generation) {
+        metadata_impl.event_state->slot.arrive(
+            [](MetadataStateBuffer& place) {
+                place.payload = MetadataStatePayload{.timestamp = 1};
+            },
+            generation);
+    };
+    hand_over_stamped(metadata_generation);
     pump_for(client, SETTLE_MS);
     EXPECT_EQ(metadata_listener.updates, 1)
         << "a payload stamped with the pre-removal generation was applied";
 
-    // Control: the same write carrying the generation the role reports now is applied, so the
+    // Control: the same hand-over carrying the generation the role reports now is applied, so the
     // refusal above came from the stale generation and nothing else.
-    ServerMetadataStateObject current;
-    current.timestamp = 1;
-    current.title = "Current Generation";
-    client.metadata()->impl_->event_state->slot.write(
-        PendingMetadataStates{.oldest = std::move(current)},
-        client.metadata()->impl_->cleanup_generation.load(std::memory_order_acquire));
+    hand_over_stamped(metadata_impl.cleanup_generation.load(std::memory_order_acquire));
     pump_until(client, [&] { return metadata_listener.updates == 2; });
 
     // roles/controller/v1.md "client/command controller object": the removal discarded the offered
@@ -716,12 +735,14 @@ TEST(RoleDeactivation, StreamStartQueuedBeforeAKeepingActivateStillStarts) {
 // messaging.md "Communication" keeps a message the client implements recognized while its role is
 // inactive, and messaging.md "server/activate" expects each side to tolerate the other's
 // inactive-role traffic rather than close on it, "since the client may not yet have received the
-// role removal". So role traffic that arrives after a removal is parsed as usual and then not
-// acted on: without that gate the first message after a removal would put the role straight back
-// in service and the teardown would be a one-shot with nothing holding it.
+// role removal". So role traffic that arrives after a removal stays recognized and is not acted
+// on, with a section for the removed role skipped unparsed: without that gate the first message
+// after a removal would put the role straight back in service and the teardown would be a one-shot
+// with nothing holding it.
 //
 // Every receive path is driven. The controls are the first half of the test, where the same
-// traffic is applied while the roles are active.
+// traffic is applied while the roles are active. Reached: SyncTask::inbound(), since chunks
+// buffered for a removed player show nowhere else.
 TEST(RoleDeactivation, TrafficForARemovedRoleIsIgnoredWithoutClosing) {
     CountingPlayerListener player_listener;
     RecordingMetadataListener metadata_listener;
@@ -836,7 +857,8 @@ TEST(RoleDeactivation, TrafficForARemovedRoleIsIgnoredWithoutClosing) {
 // alone, so its controller commands must stay off the wire until an activate adds the role.
 //
 // An inactive controller can hold no server/state, so the offered command is seeded: without it
-// the supported_commands check would drop the command before it reached the gate under test.
+// the supported_commands check would drop the command before it reached the gate under test. The
+// seed is ControllerRole::Impl::supported_commands, stamped with the Impl's cleanup_generation.
 TEST(RoleDeactivation, ControllerCommandsWaitForTheRoleToBeActive) {
     PairedClientBundle bundle(make_config(INACTIVE_ROLE_SEND_TEST_PORT));
     SendspinClient& client = bundle.client();
@@ -913,4 +935,136 @@ TEST(RoleDeactivation, ReplacingARoleVersionRemovesTheVersionInUse) {
 
     client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
     pump_for(client, 100);
+}
+
+// ============================================================================
+// The 'playback' activity
+// ============================================================================
+
+// messaging.md "stream/start": on a connection without 'playback' the client ignores the player
+// and visualizer objects in stream/start, unvalidated, and discards their data; the artwork stream
+// runs regardless. A malformed player or visualizer object, which rejects the whole stream/start
+// where 'playback' is declared and so ends the artwork stream, therefore leaves the artwork object
+// beside it applied. Control: the same stream/starts start both streams once an activation
+// declares 'playback'.
+TEST(RoleDeactivation, PlaybackStreamsWaitForThePlaybackActivity) {
+    CountingPlayerListener player_listener;
+    CountingVisualizerListener visualizer_listener;
+    RecordingArtworkListener artwork_listener;
+
+    PairedClientBundle bundle(make_config(WITHOUT_PLAYBACK_TEST_PORT));
+    SendspinClient& client = bundle.client();
+    client.add_player(make_pcm_player_config()).set_listener(&player_listener);
+    client.add_visualizer(make_visualizer_config()).set_listener(&visualizer_listener);
+    client.add_artwork(make_artwork_config()).set_listener(&artwork_listener);
+    ASSERT_TRUE(bundle.start());
+
+    const std::string roles = R"(["player@v1","visualizer@v1","artwork@v1"])";
+    FakeEncryptedServerOptions options;
+    options.answer_time = true;
+    options.first_activities_json = "[]";
+    options.first_roles_json = roles;
+    auto server =
+        connect_paired_server(bundle.peer, WITHOUT_PLAYBACK_TEST_PORT, std::move(options));
+    pump_until_synced(client);
+
+    // The image sent last marks everything before it handled.
+    ASSERT_TRUE(server->send_app_json(stream_start_artwork_json()));
+    ASSERT_TRUE(server->send_app_json(stream_start_pcm_json()));
+    ASSERT_TRUE(server->send_app_json(stream_start_visualizer_json()));
+    int64_t ts = platform_time_us() + 50 * 1000;
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_TRUE(server->send_audio(ts, 48000 / 50 * 2 * 2));
+        ASSERT_TRUE(server->send_binary(SENDSPIN_BINARY_VISUALIZER_LOUDNESS, ts,
+                                        std::string("\x00\x10", 2)));
+        ts += 20 * 1000;
+    }
+    ASSERT_TRUE(server->send_binary_body(artwork_announce(platform_time_us(), 32)));
+    ASSERT_TRUE(server->send_binary_body(artwork_part(32)));
+    pump_until(client, [&] { return artwork_listener.decodes.load() == 1; });
+    pump_for(client, SETTLE_MS);
+    EXPECT_EQ(player_listener.stream_starts, 0) << "a player stream started without playback";
+    EXPECT_EQ(visualizer_listener.stream_starts, 0)
+        << "a visualizer stream started without playback";
+    EXPECT_EQ(player_listener.audio_writes.load(), 0U);
+    EXPECT_EQ(visualizer_listener.loudness.load(), 0U);
+
+    ASSERT_TRUE(server->send_app_json(
+        R"({"type":"stream/start","payload":{"player":{},"visualizer":{},"artwork":{"channels":[)"
+        R"({"source":"album","format":"jpeg","width":100,"height":100}]}}})"));
+    ASSERT_TRUE(server->send_binary_body(artwork_announce(platform_time_us(), 32)));
+    ASSERT_TRUE(server->send_binary_body(artwork_part(32)));
+    pump_until(client, [&] { return artwork_listener.decodes.load() == 2; });
+
+    ASSERT_TRUE(server->send_app_json(
+        R"({"type":"server/activate","payload":{"activities":["playback"],"active_roles":)" +
+        roles + "}}"));
+    ASSERT_TRUE(server->send_app_json(stream_start_pcm_json()));
+    ASSERT_TRUE(server->send_app_json(stream_start_visualizer_json()));
+    pump_until(client, [&] {
+        return player_listener.stream_starts == 1 && visualizer_listener.stream_starts == 1;
+    });
+    EXPECT_FALSE(server->closed());
+
+    client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+    pump_for(client, 100);
+}
+
+// messaging.md "server/activate": a server ends the player and visualizer streams before it drops
+// 'playback'. One that leaves them running still has them ended by the drop, as its stream/end
+// would have: each consumer sees one end.
+// Control: after the server's own stream/end the drop reports no second end.
+TEST(RoleDeactivation, DroppingPlaybackEndsThePlaybackStreams) {
+    struct Row {
+        const char* name;
+        uint16_t port;
+        bool stream_end_first;
+    };
+    const Row rows[] = {
+        {"the server leaves the streams running", PLAYBACK_DROPPED_TEST_PORT, false},
+        {"Control: the server ends the streams first", PLAYBACK_DROPPED_AFTER_END_TEST_PORT, true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        CountingPlayerListener player_listener;
+        CountingVisualizerListener visualizer_listener;
+
+        PairedClientBundle bundle(make_config(row.port));
+        SendspinClient& client = bundle.client();
+        client.add_player(make_pcm_player_config()).set_listener(&player_listener);
+        client.add_visualizer(make_visualizer_config()).set_listener(&visualizer_listener);
+        ASSERT_TRUE(bundle.start());
+
+        FakeEncryptedServerOptions options;
+        options.answer_time = true;
+        options.first_roles_json = R"(["player@v1","visualizer@v1"])";
+        auto server = connect_paired_server(bundle.peer, row.port, std::move(options));
+        pump_until_synced(client);
+
+        ASSERT_TRUE(server->send_app_json(stream_start_pcm_json()));
+        ASSERT_TRUE(server->send_app_json(stream_start_visualizer_json()));
+        pump_until(client, [&] {
+            return player_listener.stream_starts == 1 && visualizer_listener.stream_starts == 1;
+        });
+        stream_audio_until(client, *server, player_listener, 1);
+        send_loudness_until(client, *server,
+                            [&] { return visualizer_listener.loudness.load() >= 1; });
+
+        if (row.stream_end_first) {
+            ASSERT_TRUE(server->send_app_json(R"({"type":"stream/end","payload":{}})"));
+        }
+        ASSERT_TRUE(server->send_app_json(
+            R"({"type":"server/activate","payload":{"activities":[],)"
+            R"("active_roles":["player@v1","visualizer@v1"]}})"));
+        pump_until(client, [&] {
+            return player_listener.stream_ends >= 1 && visualizer_listener.stream_ends >= 1;
+        });
+        pump_for(client, SETTLE_MS);
+        EXPECT_EQ(player_listener.stream_ends, 1);
+        EXPECT_EQ(visualizer_listener.stream_ends, 1);
+        EXPECT_TRUE(client.is_connected()) << "the ends came from a teardown, not the drop";
+
+        client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+        pump_for(client, 100);
+    }
 }

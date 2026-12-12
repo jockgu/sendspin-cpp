@@ -15,9 +15,14 @@
 /// PlayerRoleConfig as the player reports and enforces it: the timing parameters the player puts
 /// in every client/state player object, and the supported-format list the spec constrains.
 ///
-/// The role's Impl is driven directly and no sync-task thread is ever started, so nothing here
-/// races a background consumer: the encoded ring and the inbox hold whatever a handler put there.
-/// The binary audio chunk header is parsed directly too.
+/// The role's Impl (PlayerRole's private impl_) is driven directly and no sync-task thread is
+/// ever started, so nothing here races a background consumer: the encoded ring and the inbox hold
+/// whatever a handler put there, and an item is taken as the sync thread would (SyncTask's
+/// take_item()). The binary audio chunk header is parsed directly too. The binary dispatch tests
+/// never start the client, so they publish and adopt each client/state snapshot and dispatch the
+/// message themselves, reaching SendspinClient's protocol_task_, build_client_state(),
+/// adopt_client_state(), connection_manager_ (its install_admitted()) and
+/// process_binary_message().
 
 #include "connection.h"
 #include "connection_manager.h"
@@ -25,7 +30,7 @@
 #include "inbound_test_helpers.h"
 #include "inbox.h"
 #include "platform/time.h"
-#include "player_role_impl.h"  // build_state_fields(); private access, see tests/CMakeLists.txt
+#include "player_role_impl.h"  // build_state_fields()
 #include "protocol_messages.h"
 #include "protocol_task.h"
 #include "sync_task.h"
@@ -63,6 +68,7 @@ SendspinClientConfig make_client_config(const char* name) {
     return config;
 }
 
+// The player object of the client/state the role would send, which only the protocol task builds.
 ClientPlayerStateObject build_player_state(PlayerRole& player) {
     ClientStateMessage msg;
     player.impl_->build_state_fields(msg);
@@ -79,7 +85,9 @@ ClientPlayerStateObject build_player_state(PlayerRole& player) {
 // roles/player/v1.md "client/hello player@v1 support object": supported_formats is non-empty and
 // a player MUST list either flac or pcm, the codecs every server supports. start() refuses a list
 // that breaks the rule rather than advertising it, and refuses an opus entry in a build without the
-// Opus decoder (SENDSPIN_ENABLE_OPUS), so the hello never advertises a codec it cannot decode.
+// Opus decoder (SENDSPIN_ENABLE_OPUS), so the hello never advertises a codec it cannot decode. A
+// stream/start may name only a listed format, so an entry is refused too without channels and a
+// sample rate, or for pcm and flac without a bit depth of 1 to 32 (opus ignores the depth).
 TEST(PlayerRoleFormats, StartValidatesTheFormatList) {
 #ifdef SENDSPIN_ENABLE_OPUS
     constexpr bool OPUS_DECODES = true;
@@ -100,6 +108,12 @@ TEST(PlayerRoleFormats, StartValidatesTheFormatList) {
         {"Control: flac alone", {flac}, true},
         {"Control: pcm alone", {pcm}, true},
         {"opus beside pcm", {opus, pcm}, OPUS_DECODES},
+        {"an entry without channels", {pcm, {SendspinCodecFormat::PCM, 0, 44100, 16}}, false},
+        {"an entry without a sample rate", {pcm, {SendspinCodecFormat::FLAC, 2, 0, 16}}, false},
+        {"an entry without a bit depth", {pcm, {SendspinCodecFormat::PCM, 2, 44100, 0}}, false},
+        {"Control: a 32-bit entry", {pcm, {SendspinCodecFormat::PCM, 2, 44100, 32}}, true},
+        {"an entry deeper than 32 bits", {pcm, {SendspinCodecFormat::FLAC, 2, 44100, 33}}, false},
+        {"opus with no bit depth", {pcm, {SendspinCodecFormat::OPUS, 2, 48000, 0}}, OPUS_DECODES},
     };
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
@@ -165,6 +179,31 @@ TEST(PlayerRoleTimingParameters, ReportedLeadTimeIsTheLargerOfTheConfiguredValue
     }
 }
 
+// roles/player/v1.md "client/state player object": min_buffer_ms is 0-5000, and every client/state
+// reports the configured value, so start() refuses one over the range rather than sending it.
+TEST(PlayerRoleTimingParameters, StartRefusesAMinBufferOverTheSpecRange) {
+    struct Row {
+        const char* name;
+        uint16_t min_buffer_ms;
+        bool starts;
+    };
+    const Row rows[] = {
+        {"Control: at the spec maximum", 5000, true},
+        {"over the spec maximum", 5001, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        PlayerRoleConfig config = make_player_config();
+        config.min_buffer_ms = row.min_buffer_ms;
+        SendspinClient client(make_client_config(row.name));
+        client.add_player(std::move(config));
+        EXPECT_EQ(client.start(), row.starts);
+        if (client.is_started()) {
+            client.stop();
+        }
+    }
+}
+
 // The timing parameters describe the pipeline, not the delay knob: an inadjustable delay reports
 // 0 without touching them.
 TEST(PlayerRoleTimingParameters, ReportedWhileOutputDelayIsNotAdjustable) {
@@ -194,7 +233,7 @@ TEST(PlayerRoleSupportedCommands, EachAdjustableControlAddsItsCommandAndField) {
         std::optional<bool> mute;
         bool delay;
         bool toggled;
-        std::vector<Cmd> commands;
+        EnumSet<Cmd> commands;
     };
     const Row rows[] = {
         {"Control: defaults", std::nullopt, std::nullopt, false, false, {Cmd::VOLUME, Cmd::MUTE}},
@@ -319,8 +358,17 @@ std::unique_ptr<PlayerRole::Impl> make_impl(InboundRing* ring = nullptr) {
     static std::deque<Inbox> inboxes;
     static std::deque<InboundRing> rings;
 
+    // Every format the tests in this file stream, since a stream/start may name only a listed one.
     PlayerRoleConfig config;
-    config.audio_formats = {{SendspinCodecFormat::PCM, 2, 44100, 16}};
+    config.audio_formats = {
+        {SendspinCodecFormat::PCM, 2, 44100, 16},  {SendspinCodecFormat::PCM, 2, 48000, 24},
+        {SendspinCodecFormat::PCM, 1, 48000, 24},  {SendspinCodecFormat::PCM, 1, 48000, 16},
+        {SendspinCodecFormat::PCM, 1, 96000, 16},  {SendspinCodecFormat::FLAC, 2, 44100, 16},
+        {SendspinCodecFormat::FLAC, 2, 44100, 24},
+#ifdef SENDSPIN_ENABLE_OPUS
+        {SendspinCodecFormat::OPUS, 2, 48000, 16},
+#endif
+    };
     clients.emplace_back(SendspinClientConfig{});
     auto impl = std::make_unique<PlayerRole::Impl>(std::move(config), &clients.back());
     inboxes.emplace_back();
@@ -335,8 +383,8 @@ std::unique_ptr<PlayerRole::Impl> make_impl(InboundRing* ring = nullptr) {
 
 // A stream/start player object the role can serve: PCM sends a synthesized codec header, so the
 // blocking header send succeeds and the handler publishes the stream.
-ServerPlayerStreamObject pcm_stream_params() {
-    ServerPlayerStreamObject params;
+PlayerStreamParams pcm_stream_params() {
+    PlayerStreamParams params;
     params.codec = SendspinCodecFormat::PCM;
     params.sample_rate = 44100;
     params.channels = 2;
@@ -365,44 +413,51 @@ std::vector<uint8_t> audio_chunk(uint8_t marker = 0xDE, int64_t server_timestamp
     return chunk;
 }
 
-// An admitted player-owning connection with inert transport calls; dispatch reaches the player
-// only from one.
-class PlayerOwnerConnection : public SendspinConnection {
+// An admitted connection with inert transport calls, counting its closes; dispatch reaches a
+// role only from the connection that owns it.
+class AdmittedTestConnection : public SendspinConnection {
 public:
     void start() override {}
     void disconnect(SendspinGoodbyeReason) override {}
-    void close_transport_now() override {}
+    void close_transport_now() override {
+        ++this->closes;
+    }
     bool is_connected() const override {
         return true;
     }
     SsErr send_binary_message(const uint8_t*, size_t) override {
         return SsErr::OK;
     }
-    SsErr send_text_message(const std::string&) override {
+    SsErr send_text_message(const char* /*text*/, size_t /*len*/) override {
         return SsErr::OK;
     }
+
+    int closes{0};
 };
 
 }  // namespace
 
 // roles/player/v1.md "Audio Chunks (Binary)": the player discards incoming audio while the
 // adopted client/state snapshot reports the client unavailable; a set_available() takes effect
-// only once its snapshot is adopted. A discarded chunk's ring item stays with the dispatcher,
-// for process_inbound() to return.
-TEST(PlayerRoleAvailability, AudioIsDiscardedWhileTheClientIsUnavailable) {
+// only once its snapshot is adopted. messaging.md "stream/start": it also discards audio on a
+// connection without 'playback'. A discarded chunk's ring item stays with the dispatcher, for
+// process_inbound() to return.
+TEST(PlayerRoleAvailability, AudioIsDiscardedWhileUnavailableOrWithoutPlayback) {
     struct Row {
         const char* name;
         bool available_when_adopted;
         bool available_on_arrival;
         bool adopted_again;
+        bool playback;
         bool queued;
     };
     const Row rows[] = {
-        {"Control: available", true, true, false, true},
-        {"unavailable", false, false, false, false},
-        {"unavailable, snapshot not yet adopted", true, false, false, true},
-        {"available again, snapshot not yet adopted", false, true, false, false},
-        {"Control: available again, snapshot adopted", false, true, true, true},
+        {"Control: available", true, true, false, true, true},
+        {"unavailable", false, false, false, true, false},
+        {"unavailable, snapshot not yet adopted", true, false, false, true, true},
+        {"available again, snapshot not yet adopted", false, true, false, true, false},
+        {"Control: available again, snapshot adopted", false, true, true, true, true},
+        {"available, connection without playback", true, true, false, false, false},
     };
 
     for (const Row& row : rows) {
@@ -416,7 +471,7 @@ TEST(PlayerRoleAvailability, AudioIsDiscardedWhileTheClientIsUnavailable) {
             client.protocol_task_->publish_state(client.build_client_state());
             ClientStateMessage snapshot;
             ASSERT_TRUE(client.protocol_task_->take_state(snapshot));
-            client.adopt_client_state(std::move(snapshot));
+            client.adopt_client_state(snapshot);
         };
 
         client.set_available(row.available_when_adopted);
@@ -426,10 +481,10 @@ TEST(PlayerRoleAvailability, AudioIsDiscardedWhileTheClientIsUnavailable) {
             adopt_snapshot();
         }
 
-        auto conn = std::make_shared<PlayerOwnerConnection>();
-        conn->apply_server_activate({SendspinActivity::PLAYBACK},
-                                    std::vector<std::string>{"player@v1"}, std::nullopt,
-                                    std::nullopt);
+        auto conn = std::make_shared<AdmittedTestConnection>();
+        conn->apply_server_activate(
+            row.playback ? ActivitySet{SendspinActivity::PLAYBACK} : ActivitySet{},
+            ActiveRoles{"player@v1"}, std::nullopt, std::nullopt);
         client.connection_manager_->install_admitted(conn, role_mask_bit(SendspinRole::PLAYER));
 
         InboundMessage message = receive_into_ring(ring, audio_chunk(), 0);
@@ -439,6 +494,89 @@ TEST(PlayerRoleAvailability, AudioIsDiscardedWhileTheClientIsUnavailable) {
         if (message.item != nullptr) {
             ring.return_item(message.item);
         }
+    }
+}
+
+// roles/player/v1.md "Audio Chunks (Binary)" and roles/visualizer/v1.md "Visualization Data
+// (Binary)": an audio message shorter than 13 bytes, or a visualization message shorter than 9,
+// closes the connection, and so does one whose payload the role would discard, the client
+// unavailable or the connection without 'playback' (messaging.md "Communication": a discarded
+// payload still gets the role's required message checks). A message for a role inactive on the
+// connection is discarded unchecked (messaging.md "server/activate"), and so is one with a type
+// roles/visualizer/v1.md reserves (messaging.md "Communication": an ID the client does not
+// implement is ignored). The visualizer is never started, so it has no stream.
+TEST(BinaryMessageLength, AShortMessageForAnActiveRoleClosesTheConnection) {
+    constexpr uint8_t PLAYER = SENDSPIN_BINARY_PLAYER_AUDIO;
+    constexpr uint8_t LOUDNESS = SENDSPIN_BINARY_VISUALIZER_LOUDNESS;
+    struct Row {
+        const char* name;
+        SendspinRole role;
+        uint8_t type;
+        size_t len;
+        bool active;
+        bool available;
+        bool playback;
+        bool sync_task_running;
+        bool closes;
+    };
+    const Row rows[] = {
+        {"player one byte short", SendspinRole::PLAYER, PLAYER, 12, true, true, true, true, true},
+        {"player one byte short, unavailable", SendspinRole::PLAYER, PLAYER, 12, true, false, true,
+         true, true},
+        {"player one byte short, without playback", SendspinRole::PLAYER, PLAYER, 12, true, true,
+         false, true, true},
+        {"player one byte short, sync task not running", SendspinRole::PLAYER, PLAYER, 12, true,
+         true, true, false, true},
+        {"player one byte short, role inactive", SendspinRole::PLAYER, PLAYER, 12, false, true, true,
+         true, false},
+        {"Control: player header with no frame", SendspinRole::PLAYER, PLAYER, 13, true, true, true,
+         true, false},
+        {"Control: player header with no frame, unavailable", SendspinRole::PLAYER, PLAYER, 13,
+         true, false, true, true, false},
+        {"Control: player header with no frame, without playback", SendspinRole::PLAYER, PLAYER,
+         13, true, true, false, true, false},
+        {"visualizer one byte short, no stream", SendspinRole::VISUALIZER, LOUDNESS, 8, true, true,
+         true, true, true},
+        {"visualizer one byte short, role inactive", SendspinRole::VISUALIZER, LOUDNESS, 8, false,
+         true, true, true, false},
+        {"Control: visualizer timestamp with no data, no stream", SendspinRole::VISUALIZER,
+         LOUDNESS, 9, true, true, true, true, false},
+        {"reserved visualizer type with no timestamp", SendspinRole::VISUALIZER, 21, 1, true, true,
+         true, true, false},
+    };
+
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InboundRing ring;  // outlives the client, whose sync task holds a pointer to it
+        create_test_ring(ring);
+        SendspinClient client(make_client_config("binary-message-length"));
+        PlayerRole::Impl& impl = *client.add_player(make_player_config()).impl_;
+        VisualizerRoleConfig visualizer_config;
+        visualizer_config.stream.types = {VisualizerDataType::LOUDNESS};
+        client.add_visualizer(std::move(visualizer_config));
+        if (row.sync_task_running) {
+            bind_items(impl, ring);
+        }
+        client.set_available(row.available);
+        client.protocol_task_->publish_state(client.build_client_state());
+        ClientStateMessage snapshot;
+        ASSERT_TRUE(client.protocol_task_->take_state(snapshot));
+        client.adopt_client_state(snapshot);
+
+        // An active role is the connection's alone; an inactive one leaves it owning nothing.
+        auto conn = std::make_shared<AdmittedTestConnection>();
+        conn->apply_server_activate(
+            row.playback ? ActivitySet{SendspinActivity::PLAYBACK} : ActivitySet{},
+            row.active ? ActiveRoles{to_cstr(row.role)} : ActiveRoles{}, std::nullopt,
+            std::nullopt);
+        client.connection_manager_->install_admitted(conn,
+                                                     row.active ? role_mask_bit(row.role) : 0);
+
+        std::vector<uint8_t> bytes(row.len, 0x00);
+        bytes[0] = row.type;
+        InboundMessage message = message_over(bytes);
+        client.process_binary_message(*conn, message);
+        EXPECT_EQ(conn->closes, row.closes ? 1 : 0);
     }
 }
 
@@ -504,7 +642,7 @@ TEST(PlayerInboundHandOff, AChunkInARingItemIsDecodedInPlace) {
             row.in_ring_item ? receive_into_ring(ring, chunk, 7) : message_over(chunk, 7);
         const uint8_t* frame_in_message = message.data + 13;
 
-        impl->handle_binary(message);
+        impl->handle_binary(message, true);
         take_in_ring_order(ring);
         EXPECT_EQ(message.item, nullptr) << "the role must take the item over, or never had one";
 
@@ -549,13 +687,13 @@ TEST(PlayerInboundHandOff, AnOverQuotaPlayerDropsItsChunkWhileTheVisualizerKeeps
         auto visualizer = make_visualizer(ring);
 
         InboundMessage first = receive_into_ring(ring, audio_chunk(0x01), 0);
-        player->handle_binary(first);
+        player->handle_binary(first, true);
         const size_t one_chunk = ring.quota(InboundHolder::PLAYER).outstanding();
         ASSERT_GT(one_chunk, 0U);
         ring.quota(InboundHolder::PLAYER).set_limit(row.player_quota_chunks * one_chunk);
 
         InboundMessage second = receive_into_ring(ring, audio_chunk(0x02), 0);
-        player->handle_binary(second);
+        player->handle_binary(second, true);
         EXPECT_EQ(ring.quota(InboundHolder::PLAYER).outstanding(),
                   std::min<size_t>(2, row.player_quota_chunks) * one_chunk);
         void* held = nullptr;
@@ -564,7 +702,7 @@ TEST(PlayerInboundHandOff, AnOverQuotaPlayerDropsItsChunkWhileTheVisualizerKeeps
             // still full when the marker is handed over.
             held = player->sync_task->take_item(0);
             ASSERT_NE(held, nullptr);
-            player->handle_stream_start(pcm_stream_params());
+            player->handle_stream_start({pcm_stream_params()});
             player->handle_stream_clear();
             take_in_ring_order(ring);
             EXPECT_EQ(ring.quota(InboundHolder::PLAYER).outstanding(), one_chunk);
@@ -588,7 +726,8 @@ TEST(PlayerInboundHandOff, AnOverQuotaPlayerDropsItsChunkWhileTheVisualizerKeeps
 }
 
 // messaging.md "stream/clear": the sync task discards the audio buffered before the clear and
-// keeps what the server sent after it. The marker the protocol task appends is the boundary.
+// keeps what the server sent after it. The marker the protocol task appends is the boundary for
+// SyncTask's discard_to_clear_marker().
 TEST(PlayerInboundHandOff, StreamClearDiscardsUpToItsMarker) {
     struct Row {
         const char* name;
@@ -605,13 +744,13 @@ TEST(PlayerInboundHandOff, StreamClearDiscardsUpToItsMarker) {
         auto impl = make_impl();
         InboundRing& ring = *impl->sync_task->inbound().ring();
         InboundMessage before = receive_into_ring(ring, audio_chunk(0x01), 0);
-        impl->handle_binary(before);
+        impl->handle_binary(before, true);
         if (row.clear) {
             impl->handle_stream_clear();
             take_in_ring_order(ring);
         }
         InboundMessage after = receive_into_ring(ring, audio_chunk(0x02), 0);
-        impl->handle_binary(after);
+        impl->handle_binary(after, true);
 
         SyncContext context;
         impl->sync_task->discard_to_clear_marker(context);
@@ -622,9 +761,11 @@ TEST(PlayerInboundHandOff, StreamClearDiscardsUpToItsMarker) {
 // roles/player/v1.md "Player Buffer Accounting": a stream/clear or stream/end resets the server's
 // count, so it may refill the whole buffer before the sync task discards the audio queued ahead
 // of the boundary. The boundary releases that audio's charge at once, so the refill is kept, and
-// the sync task's later return of the old items releases nothing twice.
+// the sync task's later return of the old items releases nothing twice. A stream/clear with
+// from_timestamp removes only the chunks it discards from the count, so it frees exactly their
+// share: here one chunk of the refill fits and the next is over the quota.
 TEST(PlayerInboundHandOff, AStreamBoundaryFreesTheQuotaForTheRefillBehindIt) {
-    enum class Boundary { NONE, CLEAR, END };
+    enum class Boundary { NONE, CLEAR, CLEAR_FROM, END };
     struct Row {
         const char* name;
         Boundary boundary;
@@ -634,6 +775,7 @@ TEST(PlayerInboundHandOff, AStreamBoundaryFreesTheQuotaForTheRefillBehindIt) {
         {"Control: no boundary, the full quota drops the refill", Boundary::NONE, {0x01, 0x11}},
         // 0x00 is the clear marker, which carries no encoded bytes.
         {"stream/clear", Boundary::CLEAR, {0x01, 0x11, 0x00, 0x02, 0x12}},
+        {"stream/clear from the second chunk", Boundary::CLEAR_FROM, {0x01, 0x02}},
         {"stream/end", Boundary::END, {0x01, 0x11, 0x02, 0x12}},
     };
 
@@ -641,9 +783,9 @@ TEST(PlayerInboundHandOff, AStreamBoundaryFreesTheQuotaForTheRefillBehindIt) {
         SCOPED_TRACE(row.name);
         auto impl = make_impl();
         InboundRing& ring = *impl->sync_task->inbound().ring();
-        for (uint8_t marker : {0x01, 0x11}) {
-            InboundMessage old_chunk = receive_into_ring(ring, audio_chunk(marker), 0);
-            impl->handle_binary(old_chunk);
+        for (auto [marker, timestamp] : {std::pair<uint8_t, int64_t>{0x01, 100}, {0x11, 200}}) {
+            InboundMessage old_chunk = receive_into_ring(ring, audio_chunk(marker, timestamp), 0);
+            impl->handle_binary(old_chunk, true);
         }
         const size_t full = ring.quota(InboundHolder::PLAYER).outstanding();
         ASSERT_GT(full, 0U);
@@ -652,15 +794,70 @@ TEST(PlayerInboundHandOff, AStreamBoundaryFreesTheQuotaForTheRefillBehindIt) {
         if (row.boundary == Boundary::CLEAR) {
             impl->handle_stream_clear();
             take_in_ring_order(ring);
+        } else if (row.boundary == Boundary::CLEAR_FROM) {
+            impl->handle_stream_clear_from(200);
         } else if (row.boundary == Boundary::END) {
             impl->handle_stream_end();
         }
         for (uint8_t marker : {0x02, 0x12}) {
             InboundMessage refill = receive_into_ring(ring, audio_chunk(marker), 0);
-            impl->handle_binary(refill);
+            impl->handle_binary(refill, true);
         }
 
         EXPECT_EQ(take_all(*impl), row.listed);
+        EXPECT_EQ(ring.quota(InboundHolder::PLAYER).outstanding(), 0U)
+            << "an item's charge was kept or released twice";
+    }
+}
+
+// roles/player/v1.md "stream/clear player": a stream/clear with from_timestamp discards only the
+// listed chunks at or after it and keeps the earlier ones playing, and the chunks sent after it
+// follow them. A codec header in the discarded stretch stays, since the clear does not change the
+// stream's format. Each item taken is reported by its frame's first byte, 0xFF for the header.
+TEST(PlayerInboundHandOff, StreamClearFromKeepsTheChunksBeforeItsCut) {
+    constexpr uint8_t HEADER = 0xFF;
+    struct Row {
+        const char* name;
+        std::optional<int64_t> cut;
+        std::vector<uint8_t> taken;
+    };
+    const Row rows[] = {
+        {"Control: no clear", std::nullopt, {0x01, 0x02, HEADER, 0x03, 0x04}},
+        {"Control: a cut after every chunk discards none", 400, {0x01, 0x02, HEADER, 0x03, 0x04}},
+        {"a cut at the last chunk", 300, {0x01, 0x02, HEADER, 0x04}},
+        {"a cut ahead of the header", 200, {0x01, HEADER, 0x04}},
+        {"a cut before every chunk", 0, {HEADER, 0x04}},
+        // The PCM header's bytes read as a negative timestamp, so only this cut would reach it
+        // without the chunk-type check.
+        {"a cut at the earliest timestamp", INT64_MIN, {HEADER, 0x04}},
+    };
+
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        auto impl = make_impl();
+        InboundRing& ring = *impl->sync_task->inbound().ring();
+        const auto receive = [&](uint8_t marker, int64_t timestamp) {
+            InboundMessage message = receive_into_ring(ring, audio_chunk(marker, timestamp), 0);
+            impl->handle_binary(message, true);
+        };
+        receive(0x01, 100);
+        receive(0x02, 200);
+        impl->handle_stream_start({pcm_stream_params()});
+        take_in_ring_order(ring);
+        receive(0x03, 300);
+        if (row.cut.has_value()) {
+            impl->handle_stream_clear_from(*row.cut);
+        }
+        receive(0x04, row.cut.value_or(400));
+
+        std::vector<uint8_t> taken;
+        while (void* item = impl->sync_task->take_item(0)) {
+            taken.push_back(SyncTask::chunk_type(item) == CHUNK_TYPE_ENCODED_AUDIO
+                                ? SyncTask::encoded_data(item)[0]
+                                : HEADER);
+            impl->sync_task->inbound().return_item(item);
+        }
+        EXPECT_EQ(taken, row.taken);
         EXPECT_EQ(ring.quota(InboundHolder::PLAYER).outstanding(), 0U)
             << "an item's charge was kept or released twice";
     }
@@ -670,8 +867,8 @@ TEST(PlayerInboundHandOff, AStreamBoundaryFreesTheQuotaForTheRefillBehindIt) {
 // the old stream's audio never plays: cleanup() recalls what the sync task has not taken,
 // returning it and its quota charge to the ring, and an item the sync task takes between the
 // generation bump and the recall is dropped by its generation stamp and returned the same way.
-// That window has no observable trigger, so its row moves the generation on directly, leaving
-// the items listed.
+// That window has no observable trigger, so its row moves the generation on directly
+// (cleanup_generation), leaving the items listed.
 TEST(PlayerInboundHandOff, ATeardownRecallsTheItemsTheSyncTaskHasNotTaken) {
     enum class Teardown { NONE, CLEANUP, GENERATION_ONLY };
     struct Row {
@@ -692,7 +889,7 @@ TEST(PlayerInboundHandOff, ATeardownRecallsTheItemsTheSyncTaskHasNotTaken) {
         InboundRing& ring = *impl->sync_task->inbound().ring();
         for (uint8_t marker : {0x01, 0x02}) {
             InboundMessage message = receive_into_ring(ring, audio_chunk(marker), 0);
-            impl->handle_binary(message);
+            impl->handle_binary(message, true);
         }
         if (row.teardown == Teardown::CLEANUP) {
             impl->cleanup();
@@ -711,9 +908,9 @@ TEST(PlayerInboundHandOff, ATeardownRecallsTheItemsTheSyncTaskHasNotTaken) {
 
 // A server command the drain takes is applied only if it was admitted under the role's current
 // generation: one stamped before a teardown (taken by a drain on the far side of it) is dropped,
-// not applied after the stream it belonged to was torn down. The slot is written with the old
-// stamp directly, the payload a drain that took it before the teardown would hold; no observable
-// call stages that interleaving on demand.
+// not applied after the stream it belonged to was torn down. The slot (event_state's
+// command_slot) is written with the old stamp directly, the payload a drain that took it before
+// the teardown would hold; no observable call stages that interleaving on demand.
 TEST(PlayerTeardownGeneration, ACommandStampedBeforeATeardownIsNotApplied) {
     struct Row {
         const char* name;
@@ -765,7 +962,7 @@ TEST(PlayerHello, TheAdvertisedShareOfTheQuotaHoldsEncodedFrames) {
 
 // roles/player/v1.md "stream/start player object" ignores bit_depth for opus, which decodes to
 // 16-bit samples whatever the server sent. The codec header the sync task decodes with and the
-// params the consumer configures its output from both carry the decoded depth.
+// params stream_info() reports both carry the decoded depth.
 TEST(PlayerStreamStart, BitDepthIsTheDecodedDepth) {
     struct Row {
         const char* name;
@@ -781,11 +978,11 @@ TEST(PlayerStreamStart, BitDepthIsTheDecodedDepth) {
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
         auto impl = make_impl();
-        ServerPlayerStreamObject params = pcm_stream_params();
+        PlayerStreamParams params = pcm_stream_params();
         params.codec = row.codec;
         params.sample_rate = 48000;
         params.bit_depth = 24;
-        impl->handle_stream_start(params);
+        impl->handle_stream_start({params});
 
         void* header_item = impl->sync_task->take_item(0);
         ASSERT_NE(header_item, nullptr);
@@ -795,10 +992,122 @@ TEST(PlayerStreamStart, BitDepthIsTheDecodedDepth) {
         impl->sync_task->inbound().return_item(header_item);
         EXPECT_EQ(header.bits_per_sample, row.decoded_bit_depth);
 
-        ServerPlayerStreamObject published;
+        PlayerStreamParams published;
         uint32_t generation = 0;
         ASSERT_TRUE(impl->event_state->stream_params_slot.take(published, generation));
         EXPECT_EQ(published.bit_depth, row.decoded_bit_depth);
+    }
+}
+
+// roles/player/v1.md "stream/start player object": the format MUST be one the player listed, so a
+// stream/start naming any other is refused before anything of its stream reaches the sync task or
+// the main loop. The opus row of BitDepthIsTheDecodedDepth covers the bit depth opus ignores.
+TEST(PlayerStreamStart, AFormatThePlayerDidNotListIsRefused) {
+    struct Row {
+        const char* name;
+        uint32_t sample_rate;
+        uint8_t channels;
+        uint8_t bit_depth;
+        bool accepted;
+    };
+    const Row rows[] = {
+        {"Control: a listed format", 44100, 2, 16, true},
+        {"another sample rate", 32000, 2, 16, false},
+        {"another channel count", 44100, 6, 16, false},
+        {"another bit depth", 44100, 2, 8, false},
+        {"a format listed only for opus", 48000, 2, 16, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        auto impl = make_impl();
+        PlayerStreamParams params = pcm_stream_params();
+        params.sample_rate = row.sample_rate;
+        params.channels = row.channels;
+        params.bit_depth = row.bit_depth;
+        impl->handle_stream_start({params});
+
+        void* header_item = impl->sync_task->take_item(0);
+        EXPECT_EQ(header_item != nullptr, row.accepted);
+        if (header_item != nullptr) {
+            impl->sync_task->inbound().return_item(header_item);
+        }
+        PlayerStreamParams published;
+        uint32_t generation = 0;
+        EXPECT_EQ(impl->event_state->stream_params_slot.take(published, generation), row.accepted);
+    }
+}
+
+namespace {
+
+// A FLAC codec header as stream/start carries it: "fLaC", a last STREAMINFO block header, and a
+// STREAMINFO (RFC 9639 section 8.2) of 4096-sample blocks in the given format, its MD5 left
+// distinct so a copy that drops or moves a byte shows.
+FlacCodecHeader flac_codec_header(uint32_t sample_rate, uint8_t channels, uint8_t bits) {
+    FlacCodecHeader header{'f', 'L', 'a', 'C', 0x80, 0x00, 0x00, 0x22, 0x10, 0x00, 0x10, 0x00};
+    header[18] = static_cast<uint8_t>(sample_rate >> 12);
+    header[19] = static_cast<uint8_t>(sample_rate >> 4);
+    header[20] = static_cast<uint8_t>(((sample_rate & 0x0FU) << 4) | ((channels - 1U) << 1) |
+                                      ((bits - 1U) >> 4));
+    header[21] = static_cast<uint8_t>((bits - 1U) << 4);
+    for (size_t i = 26; i < header.size(); ++i) {
+        header[i] = static_cast<uint8_t>(i);
+    }
+    return header;
+}
+
+}  // namespace
+
+// roles/player/v1.md "Codec framing": the sync task's FLAC decoder starts from the codec header the
+// parse decoded, so the item it takes holds exactly those bytes, typed as a FLAC header.
+TEST(PlayerStreamStart, FlacHandsTheParsedHeaderToTheSyncTask) {
+    auto impl = make_impl();
+    PlayerStreamPayload payload{pcm_stream_params()};
+    payload.params.codec = SendspinCodecFormat::FLAC;
+    const FlacCodecHeader header = flac_codec_header(44100, 2, 16);
+    payload.flac_header = header;
+    impl->handle_stream_start(payload);
+
+    void* header_item = impl->sync_task->take_item(0);
+    ASSERT_NE(header_item, nullptr);
+    EXPECT_EQ(inbound_item_header(header_item)->type, CHUNK_TYPE_FLAC_HEADER);
+    ASSERT_EQ(SyncTask::encoded_size(header_item), header.size());
+    EXPECT_EQ(std::memcmp(SyncTask::encoded_data(header_item), header.data(), header.size()), 0);
+    impl->sync_task->inbound().return_item(header_item);
+}
+
+// The FLAC decoder takes its format from STREAMINFO, not from stream/start's fields, so a header
+// that describes another format than the listed one the message names is refused: the sink would
+// get the unlisted one. A 20-bit stream announced as 24 matches, since each write reports the
+// container depth.
+TEST(PlayerStreamStart, AFlacHeaderMustDescribeTheAnnouncedFormat) {
+    struct Row {
+        const char* name;
+        FlacCodecHeader header;
+        uint8_t announced_bit_depth;
+        bool accepted;
+    };
+    const Row rows[] = {
+        {"Control: the announced format", flac_codec_header(44100, 2, 16), 16, true},
+        {"another sample rate", flac_codec_header(48000, 2, 16), 16, false},
+        {"another channel count", flac_codec_header(44100, 1, 16), 16, false},
+        {"a deeper stream", flac_codec_header(44100, 2, 24), 16, false},
+        {"a 20-bit stream announced as 24", flac_codec_header(44100, 2, 20), 24, true},
+        {"a 16-bit stream announced as 24", flac_codec_header(44100, 2, 16), 24, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        auto impl = make_impl();
+        PlayerStreamPayload payload{pcm_stream_params()};
+        payload.params.codec = SendspinCodecFormat::FLAC;
+        payload.params.bit_depth = row.announced_bit_depth;
+        payload.flac_header = row.header;
+        impl->handle_stream_start(payload);
+
+        void* header_item = impl->sync_task->take_item(0);
+        EXPECT_EQ(header_item != nullptr, row.accepted);
+        if (header_item != nullptr) {
+            impl->sync_task->inbound().return_item(header_item);
+        }
     }
 }
 
@@ -808,7 +1117,7 @@ TEST(PlayerStreamStart, BitDepthIsTheDecodedDepth) {
 
 namespace {
 
-// roles/player/v1.md "Output delay": the delay a player accepts is at most 5000 ms. Spelled out
+// roles/player/v1.md "client/state player object": output_delay_ms is at most 5000. Spelled out
 // rather than read from the production constant, which is what the clamp is being checked against.
 constexpr uint16_t MAX_OUTPUT_DELAY_MS = 5000;
 
@@ -876,8 +1185,9 @@ TEST(PlayerRoleVolume, ValueOverTheSpecMaximumIsClamped) {
 TEST(PlayerRoleSupportedCommands, VolumeAndMuteCommandsAreIgnoredUnlessAdvertised) {
     class LevelListener : public PlayerRoleListener {
     public:
-        size_t on_audio_write(uint8_t* /*data*/, size_t length, uint32_t /*timeout_ms*/) override {
-            return length;
+        size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& /*format*/,
+                               uint32_t /*timeout_ms*/) override {
+            return pcm.size();
         }
         void on_volume_changed(uint8_t volume) override {
             this->volumes.push_back(volume);
@@ -928,8 +1238,9 @@ TEST(PlayerRoleSupportedCommands, VolumeAndMuteCommandsAreIgnoredUnlessAdvertise
 TEST(PlayerRoleOutputDelay, SetOutputDelayCommandIsIgnoredUnlessAdvertised) {
     class DelayListener : public PlayerRoleListener {
     public:
-        size_t on_audio_write(uint8_t* /*data*/, size_t length, uint32_t /*timeout_ms*/) override {
-            return length;
+        size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& /*format*/,
+                               uint32_t /*timeout_ms*/) override {
+            return pcm.size();
         }
         void on_output_delay_changed(uint16_t delay_ms) override {
             this->changes.push_back(delay_ms);
@@ -970,6 +1281,26 @@ TEST(PlayerRoleOutputDelay, RequestOverTheSpecMaximumIsClamped) {
     // Control: a value inside the range reaches the player unchanged.
     fixture.player->update_output_delay(MAX_OUTPUT_DELAY_MS - 1);
     EXPECT_EQ(fixture.player->get_output_delay_ms(), MAX_OUTPUT_DELAY_MS - 1);
+}
+
+// The configured initial delay is held to the same maximum as a requested one, so a player with
+// nothing persisted never reports a delay over the range either.
+TEST(PlayerRoleOutputDelay, InitialValueOverTheSpecMaximumIsClamped) {
+    struct Row {
+        const char* name;
+        uint16_t initial;
+        uint16_t expected_delay_ms;
+    };
+    const Row rows[] = {
+        {"Control: under the spec maximum", MAX_OUTPUT_DELAY_MS - 1, MAX_OUTPUT_DELAY_MS - 1},
+        {"above the spec maximum", 60000, MAX_OUTPUT_DELAY_MS},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider provider;
+        DelayClient fixture(provider, row.initial);
+        EXPECT_EQ(fixture.player->get_output_delay_ms(), row.expected_delay_ms);
+    }
 }
 
 // A server that re-sends the delay it already set must not cost a flash write, which on device is
@@ -1041,7 +1372,8 @@ TEST(PlayerRoleOutputDelay, PersistedValueIsLoadedOnlyWithinTheSpecRange) {
 // ============================================================================
 
 // The estimate an underrun leaves behind (the end of the last audio played) is moved up to the
-// current time once it trails it by more than the hard-sync threshold.
+// current time once it trails it by more than the hard-sync threshold
+// (SyncTask::starved_playtime_floor()).
 TEST(PlayerHardSync, AStarvedEstimateIsFlooredAtNow) {
     constexpr int64_t NOW = 1'000'000'000;
     struct Row {
@@ -1062,22 +1394,73 @@ TEST(PlayerHardSync, AStarvedEstimateIsFlooredAtNow) {
     }
 }
 
+// A chunk is skipped undecoded (SyncTask::chunk_is_unplayably_late()) only when it is later than
+// its own length, predicted from the previous chunk or MAX_AUDIO_CHUNK_MS until one has decoded;
+// a less late chunk is decoded.
+TEST(PlayerHardSync, OnlyAChunkLaterThanItsOwnLengthIsSkipped) {
+    constexpr int64_t PLAYTIME = 1'000'000'000;
+    constexpr int64_t TYPICAL_CHUNK_US = 25'000;
+    constexpr int64_t NO_ESTIMATE = 0;  // No chunk of the stream has decoded yet
+    struct Row {
+        const char* name;
+        int64_t client_timestamp;
+        int64_t expected_duration_us;
+        bool expected;
+    };
+    const Row rows[] = {
+        {"Control: due after the estimate", PLAYTIME + 50'000, TYPICAL_CHUNK_US, false},
+        {"Control: due exactly at the estimate", PLAYTIME, TYPICAL_CHUNK_US, false},
+        {"behind by the hard-sync threshold", PLAYTIME - 5'000, TYPICAL_CHUNK_US, false},
+        {"behind by just under its own length", PLAYTIME - 24'000, TYPICAL_CHUNK_US, false},
+        {"behind by exactly its own length", PLAYTIME - 25'000, TYPICAL_CHUNK_US, false},
+        {"behind by just over its own length", PLAYTIME - 26'000, TYPICAL_CHUNK_US, true},
+        {"behind by a long underrun", PLAYTIME - 20'000'000, TYPICAL_CHUNK_US, true},
+        {"No estimate yet: behind by more than a typical chunk", PLAYTIME - 100'000, NO_ESTIMATE,
+         false},
+        {"No estimate yet: behind by exactly the longest chunk", PLAYTIME - 150'000, NO_ESTIMATE,
+         false},
+        {"No estimate yet: behind by just over the longest chunk", PLAYTIME - 150'001, NO_ESTIMATE,
+         true},
+    };
+
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        EXPECT_EQ(SyncTask::chunk_is_unplayably_late(row.client_timestamp,
+                                                     row.expected_duration_us, PLAYTIME),
+                  row.expected);
+    }
+}
+
 namespace {
 
-// A sink that accepts every write and records the bytes in order.
+// A sink that accepts every write and records the bytes in order, and each write's length, first
+// byte and format.
 struct RecordingSink : PlayerRoleListener {
-    size_t on_audio_write(uint8_t* data, size_t length, uint32_t /*timeout_ms*/) override {
-        written.insert(written.end(), data, data + length);
-        return length;
+    struct Write {
+        size_t bytes;
+        uint8_t first_byte;
+        AudioFormat format;
+        bool operator==(const Write&) const = default;
+    };
+
+    size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& format,
+                           uint32_t /*timeout_ms*/) override {
+        written.insert(written.end(), pcm.begin(), pcm.end());
+        writes.push_back({pcm.size(), pcm.empty() ? uint8_t{0} : pcm.front(), format});
+        return pcm.size();
     }
+    void on_stream_clear() override { ++stream_clears; }
     std::vector<uint8_t> written;
+    std::vector<Write> writes;
+    uint32_t stream_clears{0};
 };
 
 }  // namespace
 
 // roles/player/v1.md "Large errors and startup": after a long underrun the estimate still ends
 // where the last audio did. Measured from there, a chunk due shortly would get the whole underrun
-// as silence ahead of it; measured from now it gets at most its own lead.
+// as silence ahead of it; measured from now it gets at most its own lead. The test thread runs
+// the hard-sync steps (SyncTask's handle_synchronize_audio() and handle_transfer_audio()).
 TEST(PlayerHardSync, AfterAnUnderrunTheGapIsMeasuredFromNow) {
     constexpr uint8_t CHUNK_SAMPLE = 0x7F;
     constexpr uint32_t LEAD_FRAMES = 44100;  // 1 s at 44.1 kHz
@@ -1092,11 +1475,10 @@ TEST(PlayerHardSync, AfterAnUnderrunTheGapIsMeasuredFromNow) {
     context.current_stream_info = AudioStreamInfo(16, 2, 44100);
     context.bytes_per_frame = context.current_stream_info.frames_to_bytes(1);
     const size_t chunk_bytes = context.current_stream_info.frames_to_bytes(CHUNK_FRAMES);
-    context.decode_buffer = TransferBuffer::create(chunk_bytes + context.bytes_per_frame,
-                                                   MemoryLocation::PREFER_INTERNAL);
-    context.decode_buffer->set_listener(&sink);
-    std::memset(context.decode_buffer->get_buffer_end(), CHUNK_SAMPLE, chunk_bytes);
-    context.decode_buffer->increase_buffer_length(chunk_bytes);
+    ASSERT_TRUE(context.decode_buffer.allocate(chunk_bytes + context.bytes_per_frame,
+                                               MemoryLocation::PREFER_INTERNAL));
+    std::memset(context.decode_buffer.get_buffer_end(), CHUNK_SAMPLE, chunk_bytes);
+    context.decode_buffer.increase_buffer_length(chunk_bytes);
     const int64_t now = platform_time_us();
     context.new_audio_client_playtime = now - 20'000'000;
     context.decoded_timestamp = now + 1'000'000;
@@ -1119,4 +1501,372 @@ TEST(PlayerHardSync, AfterAnUnderrunTheGapIsMeasuredFromNow) {
     EXPECT_LE(silence_frames, LEAD_FRAMES);
     // Control: the chunk follows the silence whole.
     EXPECT_EQ(sink.written.end() - first_chunk_byte, static_cast<std::ptrdiff_t>(chunk_bytes));
+}
+
+// ============================================================================
+// Audio output: the callback the library writes through and the format of every write
+// ============================================================================
+
+namespace {
+
+// A listener still on the deprecated on_audio_write(), recording the bytes it receives.
+struct DeprecatedFormListener : PlayerRoleListener {
+    size_t on_audio_write(uint8_t* data, size_t length, uint32_t /*timeout_ms*/) override {
+        written.insert(written.end(), data, data + length);
+        return length;
+    }
+    std::vector<uint8_t> written;
+};
+
+// An audio chunk message as handle_binary() receives it, due at server time 0, its frame `bytes`
+// bytes of `fill`.
+std::vector<uint8_t> filled_audio_chunk(uint8_t fill, size_t bytes, int64_t server_timestamp = 0) {
+    std::vector<uint8_t> chunk = audio_chunk(0xDE, server_timestamp);
+    chunk.resize(chunk.size() - 4);  // Drop audio_chunk()'s own frame
+    chunk.insert(chunk.end(), bytes, fill);
+    return chunk;
+}
+
+// A PCM stream/start player object of the given format.
+PlayerStreamParams pcm_stream(uint32_t sample_rate, uint8_t channels, uint8_t bit_depth) {
+    PlayerStreamParams params;
+    params.codec = SendspinCodecFormat::PCM;
+    params.sample_rate = sample_rate;
+    params.channels = channels;
+    params.bit_depth = bit_depth;
+    return params;
+}
+
+// The helpers below play the sync thread's steps on the test thread (SyncTask's reset_context(),
+// decode_chunk(), transfer_audio() and send_pending_silence()), since only the thread otherwise
+// writes a stream's audio and silence across a format change.
+
+// A SyncContext as IDLE leaves it for a new stream, past its initial-sync priming, so a silence
+// write does not wait for the sink to settle.
+void start_context(SyncTask& task, SyncContext& context) {
+    context.decoder = std::make_unique<SendspinDecoder>();
+    task.reset_context(context);
+    context.initial_decode = false;
+}
+
+// Takes the next item off the sync task's list and decodes it, as LOAD_CHUNK does.
+void decode_next_item(SyncTask& task, SyncContext& context) {
+    context.encoded_item = task.take_item(0);
+    ASSERT_NE(context.encoded_item, nullptr);
+    ASSERT_EQ(task.decode_chunk(context), DecodeResult::SUCCESS);
+}
+
+// Runs TRANSFER_AUDIO on the decoded chunk until everything pending is out. Bounded, so a
+// listener that takes nothing fails the caller's checks rather than hanging.
+void transfer_pending(SyncTask& task, SyncContext& context) {
+    context.release_chunk = true;
+    for (int pass = 0; pass < 8 && !task.transfer_audio(context); ++pass) {
+    }
+}
+
+}  // namespace
+
+// A listener still on the deprecated on_audio_write() (the ESPHome hub until it moves) gets the
+// audio through on_audio_output()'s default.
+TEST(PlayerAudioOutput, TheDeprecatedWriteStillReceivesTheAudio) {
+    constexpr uint8_t CHUNK_SAMPLE = 0x5A;
+    constexpr uint32_t CHUNK_FRAMES = 4;
+    constexpr uint32_t SILENCE_FRAMES = 2;
+    auto impl = make_impl();
+    DeprecatedFormListener listener;
+    impl->listener = &listener;
+    SyncContext context;
+    context.current_stream_info = AudioStreamInfo(16, 2, 44100);
+    context.bytes_per_frame = context.current_stream_info.frames_to_bytes(1);
+    const size_t chunk_bytes = context.current_stream_info.frames_to_bytes(CHUNK_FRAMES);
+    ASSERT_TRUE(context.decode_buffer.allocate(chunk_bytes + context.bytes_per_frame,
+                                               MemoryLocation::PREFER_INTERNAL));
+    std::memset(context.decode_buffer.get_buffer_end(), CHUNK_SAMPLE, chunk_bytes);
+    context.decode_buffer.increase_buffer_length(chunk_bytes);
+    context.silence_remaining = context.current_stream_info.frames_to_bytes(SILENCE_FRAMES);
+
+    transfer_pending(*impl->sync_task, context);
+
+    std::vector<uint8_t> expected(context.current_stream_info.frames_to_bytes(SILENCE_FRAMES),
+                                  0x00);
+    expected.insert(expected.end(), chunk_bytes, CHUNK_SAMPLE);
+    EXPECT_EQ(listener.written, expected);
+}
+
+// roles/player/v1.md "stream/start": a stream/start that updates the running stream changes the
+// format from the chunks after it; those before it are in the old one. Each write carries the
+// format of its own bytes, the silence included, though the main loop has already applied the
+// update by the time the old audio is written.
+TEST(PlayerAudioOutput, EachWriteCarriesTheFormatOfItsOwnBytes) {
+    constexpr AudioFormat OLD_FORMAT{.sample_rate = 44100, .channels = 2, .bits_per_sample = 16};
+    constexpr AudioFormat NEW_FORMAT{.sample_rate = 48000, .channels = 1, .bits_per_sample = 24};
+    constexpr uint8_t OLD_SAMPLE = 0xA1;
+    constexpr uint8_t NEW_SAMPLE = 0xB2;
+    constexpr size_t OLD_FRAME_BYTES = 4;
+    constexpr size_t NEW_FRAME_BYTES = 3;
+    auto impl = make_impl();
+    RecordingSink sink;
+    impl->listener = &sink;
+    // Every chunk due a second ahead, so none is skipped as late against the playtime the writes
+    // below advance.
+    impl->config.fixed_delay_us = -1'000'000;
+
+    impl->handle_stream_start(
+        {pcm_stream(OLD_FORMAT.sample_rate, OLD_FORMAT.channels, OLD_FORMAT.bits_per_sample)});
+    std::vector<uint8_t> old_chunk = filled_audio_chunk(OLD_SAMPLE, 2 * OLD_FRAME_BYTES);
+    InboundMessage old_message = message_over(old_chunk);
+    impl->handle_binary(old_message, true);
+    impl->handle_stream_start(
+        {pcm_stream(NEW_FORMAT.sample_rate, NEW_FORMAT.channels, NEW_FORMAT.bits_per_sample)});
+    std::vector<uint8_t> new_chunk = filled_audio_chunk(NEW_SAMPLE, 2 * NEW_FRAME_BYTES);
+    InboundMessage new_message = message_over(new_chunk);
+    impl->handle_binary(new_message, true);
+
+    SyncTask& task = *impl->sync_task;
+    SyncContext context;
+    start_context(task, context);
+    ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));  // The old format's header
+    ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));  // Its chunk
+    // A hard-sync gap ahead of it
+    context.silence_remaining = 2 * OLD_FRAME_BYTES;
+    transfer_pending(task, context);
+    // Underflow silence still pending when the update's header is taken: counted in the old
+    // format's bytes, which are not whole frames of the new one.
+    context.silence_remaining = 2 * OLD_FRAME_BYTES;
+    ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));  // The update's header
+    ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));  // Its chunk
+    transfer_pending(task, context);
+    // A hard-sync gap in the new format
+    context.silence_remaining = 2 * NEW_FRAME_BYTES;
+    task.send_pending_silence(context);
+
+    using Write = RecordingSink::Write;
+    const std::vector<Write> expected = {
+        {2 * OLD_FRAME_BYTES, 0x00, OLD_FORMAT},
+        {2 * OLD_FRAME_BYTES, OLD_SAMPLE, OLD_FORMAT},
+        {2 * NEW_FRAME_BYTES, NEW_SAMPLE, NEW_FORMAT},
+        {2 * NEW_FRAME_BYTES, 0x00, NEW_FORMAT},
+    };
+    ASSERT_EQ(sink.writes.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        SCOPED_TRACE("write " + std::to_string(i));
+        EXPECT_EQ(sink.writes[i].bytes, expected[i].bytes);
+        EXPECT_EQ(sink.writes[i].first_byte, expected[i].first_byte);
+        EXPECT_EQ(sink.writes[i].format, expected[i].format)
+            << sink.writes[i].format.sample_rate << " Hz, "
+            << int{sink.writes[i].format.channels} << " ch, "
+            << int{sink.writes[i].format.bits_per_sample} << "-bit";
+    }
+}
+
+// roles/player/v1.md "stream/start": the audio written before an update that changes the sample
+// rate plays at the old rate. The sink's queue is timed run by run, its reports taken from the
+// oldest run first, so the old audio still queued keeps its own duration. Reached: SyncTask's
+// process_playback_progress(), the step that turns a report into the playtime estimate.
+TEST(PlayerAudioOutput, AudioQueuedBeforeARateChangeKeepsItsOwnDuration) {
+    constexpr uint32_t OLD_RATE = 48000;
+    constexpr uint32_t NEW_RATE = 96000;
+    constexpr uint32_t CHUNK_FRAMES = 960;  // 20 ms at the old rate, 10 ms at the new one
+    constexpr size_t FRAME_BYTES = 2;       // 16-bit mono
+    constexpr int64_t FINISH = 1'000'000'000;
+    auto impl = make_impl();
+    RecordingSink sink;
+    impl->listener = &sink;
+    // Every chunk due a second ahead, so none is skipped as late.
+    impl->config.fixed_delay_us = -1'000'000;
+
+    impl->handle_stream_start({pcm_stream(OLD_RATE, 1, 16)});
+    std::vector<uint8_t> old_chunk = filled_audio_chunk(0x11, CHUNK_FRAMES * FRAME_BYTES);
+    InboundMessage old_message = message_over(old_chunk);
+    impl->handle_binary(old_message, true);
+    impl->handle_stream_start({pcm_stream(NEW_RATE, 1, 16)});
+    std::vector<uint8_t> new_chunk = filled_audio_chunk(0x22, CHUNK_FRAMES * FRAME_BYTES);
+    InboundMessage new_message = message_over(new_chunk);
+    impl->handle_binary(new_message, true);
+
+    SyncTask& task = *impl->sync_task;
+    SyncContext context;
+    start_context(task, context);
+    for (int stream = 0; stream < 2; ++stream) {
+        ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));  // The header
+        ASSERT_NO_FATAL_FAILURE(decode_next_item(task, context));  // Its chunk
+        transfer_pending(task, context);
+    }
+    ASSERT_EQ(sink.written.size(), 2 * CHUNK_FRAMES * FRAME_BYTES);
+
+    // Each report in turn, the estimate the finish time plus what is still queued.
+    struct Report {
+        const char* name;
+        uint32_t frames_played;
+        int64_t queued_us;
+    };
+    const Report reports[] = {
+        {"half the old audio played", 480, 10'000 + 10'000},
+        {"the rest of it and half the new audio", 960, 5'000},
+        {"more than is queued", 1000, 0},
+    };
+    for (const Report& report : reports) {
+        SCOPED_TRACE(report.name);
+        task.notify_audio_played(report.frames_played, FINISH);
+        task.process_playback_progress(context);
+        EXPECT_EQ(context.new_audio_client_playtime, FINISH + report.queued_us);
+    }
+}
+
+namespace {
+
+// A player streaming 44.1 kHz stereo PCM, its codec header decoded as the sync thread would, past
+// priming and not hard syncing, every chunk due a second ahead so none is skipped as late.
+struct CutFixture {
+    CutFixture() {
+        this->impl->listener = &this->sink;
+        this->impl->config.fixed_delay_us = -1'000'000;
+        this->impl->handle_stream_start({pcm_stream(44100, 2, 16)});
+        start_context(this->task, this->context);
+        decode_next_item(this->task, this->context);  // The codec header
+        this->context.hard_syncing = false;
+    }
+    // Queues a 4-frame chunk stamped `server_timestamp`.
+    void receive(int64_t server_timestamp) {
+        std::vector<uint8_t> chunk = filled_audio_chunk(0x5A, 16, server_timestamp);
+        InboundMessage message = message_over(chunk);
+        this->impl->handle_binary(message, true);
+    }
+    std::unique_ptr<PlayerRole::Impl> impl = make_impl();
+    RecordingSink sink;
+    SyncTask& task = *impl->sync_task;
+    SyncContext context;
+};
+
+}  // namespace
+
+// A full stream/clear must flush audio already queued in the platform output. A timestamped cut
+// is handled separately so audio before its cut can continue to drain.
+TEST(PlayerStreamClear, OnlyFullClearNotifiesThePlatformOutput) {
+    CutFixture full_clear;
+    full_clear.task.apply_stream_clear(full_clear.context);
+    EXPECT_EQ(full_clear.sink.stream_clears, 1U);
+
+    CutFixture timestamped_cut;
+    timestamped_cut.receive(200);
+    ASSERT_NO_FATAL_FAILURE(decode_next_item(timestamped_cut.task, timestamped_cut.context));
+    timestamped_cut.impl->handle_stream_clear_from(200);
+    SyncTaskState state = SyncTaskState::TRANSFER_AUDIO;
+    timestamped_cut.task.apply_stream_cut(timestamped_cut.context, state);
+    EXPECT_EQ(timestamped_cut.sink.stream_clears, 0U);
+}
+
+// The chunk the sync task decoded before a stream/clear with from_timestamp is dropped, with the
+// gap silence queued ahead of it, only if it starts at or after the cut; the task then loads the
+// next chunk. A replacement queued after the cut and decoded before the task saw it is kept: the
+// cut was applied while the replacement was not yet listed. Reaches SyncTask's apply_stream_cut()
+// and event_flags_, the step and the flag the sync thread runs and reads.
+TEST(PlayerStreamClearFrom, TheDecodedChunkGoesOnlyIfItStartsAtOrAfterTheCut) {
+    constexpr int64_t CHUNK_TS = 200;
+    constexpr size_t GAP_SILENCE = 64;
+    struct Row {
+        const char* name;
+        int64_t cut;
+        bool replacement;
+        bool dropped;
+    };
+    const Row rows[] = {
+        {"Control: the chunk starts before the cut", 300, false, false},
+        {"the chunk starts at the cut", CHUNK_TS, false, true},
+        {"the chunk starts after the cut", 100, false, true},
+        {"a replacement queued after the cut", 100, true, false},
+    };
+
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        CutFixture f;
+        ASSERT_FALSE(testing::Test::HasFatalFailure());
+        if (row.replacement) {
+            f.impl->handle_stream_clear_from(row.cut);
+        }
+        f.receive(CHUNK_TS);
+        ASSERT_NO_FATAL_FAILURE(decode_next_item(f.task, f.context));
+        if (!row.replacement) {
+            f.impl->handle_stream_clear_from(row.cut);
+        }
+        ASSERT_NE(f.task.event_flags_.get() & COMMAND_STREAM_CUT, 0U);
+        const size_t decoded = f.context.decode_buffer.available();
+        ASSERT_GT(decoded, 0U);
+        f.context.silence_remaining = GAP_SILENCE;
+        SyncTaskState state = SyncTaskState::TRANSFER_AUDIO;
+
+        f.task.apply_stream_cut(f.context, state);
+        EXPECT_EQ(f.task.event_flags_.get() & COMMAND_STREAM_CUT, 0U);
+        EXPECT_EQ(f.context.decode_buffer.available(), row.dropped ? 0U : decoded);
+        EXPECT_EQ(f.context.silence_remaining, row.dropped ? 0U : GAP_SILENCE);
+        EXPECT_EQ(state, row.dropped ? SyncTaskState::LOAD_CHUNK : SyncTaskState::TRANSFER_AUDIO);
+    }
+}
+
+// roles/player/v1.md "stream/clear player": the first chunk decoded at or after a cut is aligned
+// against the settle threshold (hard_syncing), so an overlap with audio the sink already holds is
+// dropped rather than soft-synced; a kept chunk before the cut is not, and the cut is spent on the
+// first chunk past it, or on a seek. A replacement decoded before the sync task noted the cut is
+// marked when it does, unless its sync already ran. Reaches SyncTask's apply_stream_cut() and
+// apply_stream_clear(), the steps the sync thread runs on the cut and seek flags.
+TEST(PlayerStreamClearFrom, TheFirstChunkFromTheCutIsAlignedTightly) {
+    constexpr int64_t CUT = 200;
+    enum class Cut : uint8_t {
+        NONE,
+        NOTED_BEFORE_DECODE,
+        TWO_NOTED,
+        NOTED_BEFORE_SYNC,
+        NOTED_AFTER_SYNC,
+        THEN_SEEK,
+    };
+    struct Row {
+        const char* name;
+        Cut cut;
+        int64_t chunk_ts;
+        bool hard_syncing;
+        int64_t pending;
+    };
+    const Row rows[] = {
+        {"Control: no cut", Cut::NONE, CUT, false, INT64_MAX},
+        {"a kept chunk before the cut", Cut::NOTED_BEFORE_DECODE, CUT - 1, false, CUT},
+        {"the chunk at the cut", Cut::NOTED_BEFORE_DECODE, CUT, true, INT64_MAX},
+        {"a chunk after the cut", Cut::NOTED_BEFORE_DECODE, CUT + 100, true, INT64_MAX},
+        {"the replacement of an earlier cut than the latest", Cut::TWO_NOTED, CUT, true, INT64_MAX},
+        {"the replacement decoded before the cut was noted", Cut::NOTED_BEFORE_SYNC, CUT, true,
+         INT64_MAX},
+        {"the replacement already synced when the cut was noted", Cut::NOTED_AFTER_SYNC, CUT, false,
+         INT64_MAX},
+        {"a seek after the cut", Cut::THEN_SEEK, CUT - 1, true, INT64_MAX},
+    };
+
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        CutFixture f;
+        ASSERT_FALSE(testing::Test::HasFatalFailure());
+        SyncTaskState state = SyncTaskState::LOAD_CHUNK;
+        if (row.cut != Cut::NONE) {
+            f.impl->handle_stream_clear_from(CUT);
+        }
+        if (row.cut == Cut::NOTED_BEFORE_DECODE || row.cut == Cut::TWO_NOTED ||
+            row.cut == Cut::THEN_SEEK) {
+            f.task.apply_stream_cut(f.context, state);
+        }
+        if (row.cut == Cut::TWO_NOTED) {
+            f.impl->handle_stream_clear_from(CUT + 100);
+            f.task.apply_stream_cut(f.context, state);
+        }
+        if (row.cut == Cut::THEN_SEEK) {
+            f.task.apply_stream_clear(f.context);
+        }
+        f.receive(row.chunk_ts);
+        ASSERT_NO_FATAL_FAILURE(decode_next_item(f.task, f.context));
+        if (row.cut == Cut::NOTED_BEFORE_SYNC || row.cut == Cut::NOTED_AFTER_SYNC) {
+            state = row.cut == Cut::NOTED_BEFORE_SYNC ? SyncTaskState::SYNCHRONIZE_AUDIO
+                                                      : SyncTaskState::TRANSFER_AUDIO;
+            f.task.apply_stream_cut(f.context, state);
+        }
+        EXPECT_EQ(f.context.hard_syncing, row.hard_syncing);
+        EXPECT_EQ(f.context.pending_cut_us, row.pending)
+            << "the cut stays pending until a chunk reaches it, and only that long";
+    }
 }

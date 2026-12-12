@@ -294,9 +294,10 @@ TEST(ConnectionLifecycle, JunkProbeDoesNotBlockRealServer) {
                                     std::string(NOISE_SUITE_CHACHAPOLY), server_identity,
                                     bundle.peer.record.psk_id, bundle.peer.psk);
     pump_until(client, [&] { return client.is_connected(); });
-    auto info = client.get_server_information();
+    EXPECT_EQ(refreshed_server_id(client), server_identity.peer_id());
+    const std::optional<ServerInformation> info = client.server_information();
     ASSERT_TRUE(info.has_value());
-    EXPECT_EQ(info->server_id, server_identity.peer_id());
+    EXPECT_EQ(info->name, FAKE_SERVER_HELLO_NAME);
 
     // The probes never complete a WebSocket handshake, so the transport layer closes them without
     // them ever reaching the manager (host: IXWebSocket's 3 s server-side handshake timeout; on
@@ -346,9 +347,7 @@ TEST(ConnectionLifecycle, SlowOutboundSurvivesUpgradeTier) {
     // tier must ride that out and still establish. Completion is the whole verdict, so the wait
     // carries no bound of its own: a cut outbound clock never establishes and hangs here.
     pump_until(client, [&] { return client.is_connected(); });
-    auto info = client.get_server_information();
-    ASSERT_TRUE(info.has_value());
-    EXPECT_EQ(info->server_id, server_identity.peer_id());
+    EXPECT_EQ(refreshed_server_id(client), server_identity.peer_id());
 
     client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
     pump_for(client, 100);
@@ -394,9 +393,7 @@ TEST(ConnectionLifecycle, InFlightOutboundDoesNotBlockInboundAdmission) {
                                     std::string(NOISE_SUITE_CHACHAPOLY), server_identity,
                                     bundle.peer.record.psk_id, bundle.peer.psk);
     pump_until(client, [&] { return client.is_connected(); });
-    auto info = client.get_server_information();
-    ASSERT_TRUE(info.has_value());
-    EXPECT_EQ(info->server_id, server_identity.peer_id());
+    EXPECT_EQ(refreshed_server_id(client), server_identity.peer_id());
     EXPECT_FALSE(real_server.closed())
         << "the real server must be admitted, not rejected while an outbound attempt is in flight";
 
@@ -432,7 +429,7 @@ TEST(ConnectionLifecycle, TwoServerRaceResolvedByPreference) {
                                  identity_a, peer_a.record.psk_id, peer_a.psk,
                                  rank_zero_peer_options());
     pump_until(client, [&] {
-        auto info = client.get_server_information();
+        auto info = client.server_information();
         return info.has_value() && info->server_id == identity_a.peer_id();
     });
 
@@ -443,9 +440,10 @@ TEST(ConnectionLifecycle, TwoServerRaceResolvedByPreference) {
                                  identity_b, peer_b.record.psk_id, peer_b.psk,
                                  rank_zero_peer_options());
     pump_until(client, [&] {
-        auto info = client.get_server_information();
+        auto info = client.server_information();
         return info.has_value() && info->server_id == identity_b.peer_id();
     });
+    EXPECT_EQ(refreshed_server_id(client), identity_b.peer_id());
 
     // The displaced incumbent is released with a goodbye, not left dangling.
     pump_until(client, [&] { return server_a.closed(); });
@@ -505,36 +503,34 @@ constexpr uint16_t LIVENESS_DISABLED_PORT = 18985;
 SendspinClientConfig make_liveness_config(uint16_t port, int64_t liveness_timeout_ms) {
     SendspinClientConfig config = make_config(port);
     config.time_burst_interval_ms = 20;
-    config.time_burst_response_timeout_ms = 20;
     config.liveness_timeout_ms = liveness_timeout_ms;
     return config;
 }
 
 }  // namespace
 
-// resolve_liveness_timeout_ms() either derives the window from the configured burst settings or
-// takes an explicitly configured one, and clamps either to the cap.
+// resolve_liveness_timeout_ms() either derives the window from the burst spacing start() allows,
+// whatever the configured burst settings, or takes an explicitly configured one, and clamps either
+// to the cap.
 TEST(LivenessTimeout, ResolvesFromConfig) {
     struct Row {
         const char* name;
         std::optional<uint32_t> burst_interval_ms;
-        std::optional<uint32_t> burst_response_timeout_ms;
         std::optional<int64_t> explicit_timeout_ms;
         int64_t expected_ms;
     };
     const Row rows[] = {
-        {"defaults derive", std::nullopt, std::nullopt, std::nullopt, 60000},
-        {"longer interval widens the window", 60000, std::nullopt, std::nullopt, 210000},
-        {"response timeout widens the window", 10000, 20000, std::nullopt, 90000},
-        {"explicit value overrides the derivation", 60000, std::nullopt, 5000, 5000},
-        {"explicit zero disables the check", 60000, std::nullopt, 0, 0},
-        {"Control: explicit value at the cap is kept", std::nullopt, std::nullopt,
+        {"Control: the defaults derive three burst spacings", std::nullopt, std::nullopt, 30000},
+        {"a short interval leaves the window as derived", 50, std::nullopt, 30000},
+        {"the longest interval leaves the window as derived",
+         SendspinClientConfig::MAX_BURST_INTERVAL_MS, std::nullopt, 30000},
+        {"explicit value overrides the derivation", 50, 5000, 5000},
+        {"explicit zero disables the check", std::nullopt, 0, 0},
+        {"Control: explicit value at the cap is kept", std::nullopt,
          SendspinClientConfig::MAX_LIVENESS_TIMEOUT_MS,
          SendspinClientConfig::MAX_LIVENESS_TIMEOUT_MS},
-        {"explicit value above the cap is clamped", std::nullopt, std::nullopt,
+        {"explicit value above the cap is clamped", std::nullopt,
          SendspinClientConfig::MAX_LIVENESS_TIMEOUT_MS + 1,
-         SendspinClientConfig::MAX_LIVENESS_TIMEOUT_MS},
-        {"derived value above the cap is clamped", 900000, std::nullopt, std::nullopt,
          SendspinClientConfig::MAX_LIVENESS_TIMEOUT_MS},
     };
 
@@ -543,9 +539,6 @@ TEST(LivenessTimeout, ResolvesFromConfig) {
         SendspinClientConfig config;
         if (row.burst_interval_ms.has_value()) {
             config.time_burst_interval_ms = row.burst_interval_ms.value();
-        }
-        if (row.burst_response_timeout_ms.has_value()) {
-            config.time_burst_response_timeout_ms = row.burst_response_timeout_ms.value();
         }
         config.liveness_timeout_ms = row.explicit_timeout_ms;
         EXPECT_EQ(resolve_liveness_timeout_ms(config), row.expected_ms);
@@ -670,7 +663,7 @@ TEST(ConnectionLifecycle, SilentEstablishedPeerIsDropped) {
     pump_until(client, [&] { return silent.closed(); });
     EXPECT_EQ(silent.goodbye_reason().value_or(""), "restart")
         << "a peer dropped for liveness must be told to restart";
-    EXPECT_FALSE(client.get_server_information().has_value())
+    EXPECT_FALSE(refreshed_server_id(client).has_value())
         << "a dropped peer must not be left as the current connection";
 }
 
@@ -778,9 +771,13 @@ TEST(ConnectionLifecycle, TwoPeersAtOnceSettleOnThePreferredOne) {
     EXPECT_TRUE(reason == "another_server" || reason == "concurrent_attempt")
         << "the other server must be told why it was released, not '" << reason << "'";
     // Server information names the winner as soon as it is installed; the connected flag rises
-    // only at the end of that tick, so both are waited on.
+    // only at the end of that tick, so both are waited on. Nothing pumps loop() here, so the
+    // getter that reads the protocol task's published state is the one that shows it.
     wait_until([&] {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
         auto info = client.get_server_information();
+#pragma GCC diagnostic pop
         return client.is_connected() && info.has_value() &&
                info->server_id == peer_b.server_identity.peer_id();
     });

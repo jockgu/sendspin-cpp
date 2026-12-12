@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Unit tests for the admission/trust enforcement and arbitration functions:
+// Unit tests for the admissibility check and the arbitration functions:
 // the allowed-activity-set table and rejection order in messaging.md "server/activate", and the
 // priority rules in connection.md "Multiple servers (server-initiated)".
 
 #include "admission.h"
 #include "protocol_messages.h"
 #include "record_store.h"
+#include "sendspin/config.h"
 #include "sendspin/types.h"
 
 #include <gtest/gtest.h>
@@ -27,11 +28,12 @@
 #include <initializer_list>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace sendspin;  // NOLINT(google-build-using-namespace): test-local convenience
 
-using Acts = std::vector<SendspinActivity>;
+using Acts = ActivitySet;
 
 static const auto PB = SendspinActivity::PLAYBACK;
 static const auto PR = SendspinActivity::PAIRING;
@@ -189,24 +191,30 @@ TEST(RejectReason, PairingRequiredOnlyWhereUnpairedAccessWouldHaveAdmitted) {
         Acts activities;
         bool has_roles;
         bool unpaired_access;
+        bool pairing_ok;
         SendspinGoodbyeReason expected;
     };
     const auto PAIRING_REQUIRED = SendspinGoodbyeReason::PAIRING_REQUIRED;
     const auto UNAUTHORIZED = SendspinGoodbyeReason::UNAUTHORIZED;
     const Row rows[] = {
-        {"Sentinel/[playback]/no-roles", SENTINEL, Acts{PB}, false, false, PAIRING_REQUIRED},
-        {"Sentinel/[playback]/roles", SENTINEL, Acts{PB}, true, false, PAIRING_REQUIRED},
-        {"Sentinel/[]/roles", SENTINEL, Acts{}, true, false, PAIRING_REQUIRED},
+        {"Sentinel/[playback]/no-roles", SENTINEL, Acts{PB}, false, false, true, PAIRING_REQUIRED},
+        {"Sentinel/[playback]/roles", SENTINEL, Acts{PB}, true, false, true, PAIRING_REQUIRED},
+        {"Sentinel/[]/roles", SENTINEL, Acts{}, true, false, true, PAIRING_REQUIRED},
         // The Pairing PSK gates playback on unpaired access exactly as the Sentinel PSK does.
-        {"Pairing/[playback]/no-roles", PAIRING_CAT, Acts{PB}, false, false, PAIRING_REQUIRED},
-        {"Pairing/[pairing,playback]/no-roles", PAIRING_CAT, Acts{PR, PB}, false, false,
+        {"Pairing/[playback]/no-roles", PAIRING_CAT, Acts{PB}, false, false, true,
          PAIRING_REQUIRED},
+        {"Pairing/[pairing,playback]/no-roles", PAIRING_CAT, Acts{PR, PB}, false, false, true,
+         PAIRING_REQUIRED},
+        // A refused pairing object stays refused with unpaired access on, so enabling it would
+        // not have admitted the activation.
+        {"Sentinel/[pairing,playback]/bad-method", SENTINEL, Acts{PR, PB}, false, false, false,
+         UNAUTHORIZED},
         // Pairing is not a long-term activity set under any setting, so enabling unpaired access
         // would not have admitted it.
-        {"LongTerm/[pairing]/no-unpaired", LONG_TERM, Acts{PR}, false, false, UNAUTHORIZED},
-        {"LongTerm/[pairing,playback]/no-unpaired", LONG_TERM, Acts{PR, PB}, false, false,
+        {"LongTerm/[pairing]/no-unpaired", LONG_TERM, Acts{PR}, false, false, true, UNAUTHORIZED},
+        {"LongTerm/[pairing,playback]/no-unpaired", LONG_TERM, Acts{PR, PB}, false, false, true,
          UNAUTHORIZED},
-        {"LongTerm/[pairing]/unpaired", LONG_TERM, Acts{PR}, false, true, UNAUTHORIZED},
+        {"LongTerm/[pairing]/unpaired", LONG_TERM, Acts{PR}, false, true, true, UNAUTHORIZED},
     };
 
     for (const Row& row : rows) {
@@ -214,8 +222,67 @@ TEST(RejectReason, PairingRequiredOnlyWhereUnpairedAccessWouldHaveAdmitted) {
         // Call the production function the activate handler calls: a local reimplementation of the
         // same condition would keep this test green no matter what the handler does.
         EXPECT_EQ(inadmissible_reject_reason(row.category, row.activities, row.has_roles,
-                                             row.unpaired_access),
+                                             row.unpaired_access, row.pairing_ok),
                   row.expected);
+    }
+}
+
+// messaging.md "server/activate": the pairing object must name a method matching the PSK
+// category and offered by the client, and a dynamic_pairing_code one an offered format.
+TEST(PairingMethodRefusal, AcceptsOnlyAnOfferedMethodMatchingThePsk) {
+    using M = SendspinPairMethod;
+    using F = SendspinPairingCodeFormat;
+    SendspinClientConfig dynamic_cfg;
+    dynamic_cfg.pairing_code_out_channels = {SendspinPairingCodeChannel::DISPLAY};
+    dynamic_cfg.pairing_code_formats = {F::DIGITS};
+    SendspinClientConfig static_cfg;
+    static_cfg.static_pairing_code = "13572468";
+    const SendspinClientConfig psk_only_cfg;
+    // Formats listed but no out-channel: the dynamic code is not offered, yet its format would be.
+    SendspinClientConfig formats_only_cfg;
+    formats_only_cfg.pairing_code_formats = {F::DIGITS};
+
+    struct Row {
+        const char* name;
+        PskCategory category;
+        Acts activities;
+        std::optional<M> method;
+        std::optional<F> format;
+        const SendspinClientConfig* config;
+        bool accepted;
+    };
+    const Row rows[] = {
+        // pairing_psk on the Sentinel PSK would be refused if the object were checked.
+        {"no-pairing-activity/ignores-object", SENTINEL, Acts{PB}, M::PAIRING_PSK, std::nullopt,
+         &psk_only_cfg, true},  // Control:
+        {"pairing_psk/pairing-psk", PAIRING_CAT, Acts{PR}, M::PAIRING_PSK, std::nullopt,
+         &psk_only_cfg, true},  // Control:
+        {"pairing_psk/sentinel", SENTINEL, Acts{PR, PB}, M::PAIRING_PSK, std::nullopt,
+         &psk_only_cfg, false},
+        {"method-absent", SENTINEL, Acts{PR}, std::nullopt, std::nullopt, &psk_only_cfg, false},
+        {"static/offered", SENTINEL, Acts{PR}, M::STATIC_PAIRING_CODE, std::nullopt, &static_cfg,
+         true},  // Control:
+        {"static/on-pairing-psk", PAIRING_CAT, Acts{PR}, M::STATIC_PAIRING_CODE, std::nullopt,
+         &static_cfg, false},
+        {"static/not-offered", SENTINEL, Acts{PR}, M::STATIC_PAIRING_CODE, std::nullopt,
+         &psk_only_cfg, false},
+        {"dynamic/offered-format", SENTINEL, Acts{PR}, M::DYNAMIC_PAIRING_CODE, F::DIGITS,
+         &dynamic_cfg, true},  // Control:
+        {"dynamic/unoffered-format", SENTINEL, Acts{PR}, M::DYNAMIC_PAIRING_CODE, F::QR_CODE,
+         &dynamic_cfg, false},
+        {"dynamic/no-format", SENTINEL, Acts{PR}, M::DYNAMIC_PAIRING_CODE, std::nullopt,
+         &dynamic_cfg, false},
+        {"dynamic/not-offered", SENTINEL, Acts{PR}, M::DYNAMIC_PAIRING_CODE, F::DIGITS,
+         &formats_only_cfg, false},
+    };
+
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        ServerActivateMessage msg;
+        msg.activities = row.activities;
+        msg.pairing_method = row.method;
+        msg.pairing_format = row.format;
+        EXPECT_EQ(pairing_method_refusal(row.category, msg, *row.config) == nullptr, row.accepted);
     }
 }
 
@@ -280,7 +347,7 @@ TEST(ActivityRank, HighestDeclaredActivityWins) {
 
 static bool admit(const Acts& incoming_acts, const std::string& incoming_id,
                   const Acts& admitted_acts, const std::string& admitted_id, bool has_admitted,
-                  const std::optional<std::string>& last_playback = std::nullopt,
+                  std::string_view last_playback = {},
                   bool admitted_pairing_in_flight = true) {
     return should_admit_connection(incoming_acts, incoming_id, admitted_acts, admitted_id,
                                    has_admitted, last_playback, admitted_pairing_in_flight);
@@ -323,7 +390,7 @@ TEST(ShouldAdmitConnection, RankAndPairingShieldDecideDisplacement) {
     for (const Row& row : rows) {
         SCOPED_TRACE(row.name);
         EXPECT_EQ(admit(row.incoming, "server-new", row.admitted, "server-old", row.has_admitted,
-                        std::nullopt, row.admitted_pairing_in_flight),
+                        {}, row.admitted_pairing_in_flight),
                   row.expected);
     }
 }
@@ -335,14 +402,14 @@ TEST(ShouldAdmitConnection, BothRankZeroResolveByLastPlaybackServer) {
         const char* name;
         std::string incoming_id;
         std::string admitted_id;
-        std::optional<std::string> last_playback;
+        std::string last_playback;  // empty for none
         bool expected;
     };
     const Row rows[] = {
         {"incoming-is-last-playback", "server_a", "server_b", "server_a", true},  // Control:
         {"admitted-is-last-playback", "server_b", "server_a", "server_a", false},
         {"neither-is-last-playback", "server_c", "server_b", "server_a", false},
-        {"no-last-playback", "server_a", "server_b", std::nullopt, false},
+        {"no-last-playback", "server_a", "server_b", "", false},
         // Both match: the incumbent is already the last-playback server, so there is nothing to
         // gain by swapping.
         {"both-are-last-playback", "server_a", "server_a", "server_a", false},
@@ -367,10 +434,10 @@ TEST(ShouldAdmitConnection, FinalizedPairingNoLongerBlocksHigherRankedIncoming) 
     const Acts admitted{SendspinActivity::PAIRING};   // rank 1
 
     EXPECT_FALSE(should_admit_connection(incoming, "server-new", admitted, "server-pairing", true,
-                                         std::nullopt, /*admitted_pairing_in_flight=*/true))
+                                         {}, /*admitted_pairing_in_flight=*/true))
         << "a pairing still in flight must not be displaced";
     EXPECT_TRUE(should_admit_connection(incoming, "server-new", admitted, "server-pairing", true,
-                                        std::nullopt, /*admitted_pairing_in_flight=*/false))
+                                        {}, /*admitted_pairing_in_flight=*/false))
         << "a pairing that already finalized must not keep blocking a rank-2 incoming";
 }
 

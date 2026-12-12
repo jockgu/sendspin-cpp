@@ -27,6 +27,7 @@
 /// Options:
 ///   -u URL    Connect to a WebSocket URL (e.g. ws://192.168.1.10:8928/sendspin)
 ///   -p PORT   Listen on PORT (default: 8928)
+///   -f        Stream FLAC-encoded audio instead of PCM
 ///   -o        Stream Opus-encoded audio instead of PCM (needs SENDSPIN_ENABLE_OPUS)
 ///   -s DBFS   Report line sense: signal present while the input's level is at or above DBFS
 ///   -l LEVEL  Set log level: none, error, warn, info (default), debug, verbose
@@ -64,6 +65,7 @@
 #include <cstring>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -72,9 +74,9 @@ using namespace sendspin;
 static constexpr uint16_t DEFAULT_SENDSPIN_PORT = SendspinClientConfig::DEFAULT_SERVER_PORT;
 static const char* SENDSPIN_PATH = "/sendspin";
 
-// 48 kHz / 16-bit: what most input devices deliver natively, and legal for both PCM and -o Opus.
-// The channel count follows the default input device, clamped to stereo. Each callback carries
-// one chunk's worth of frames, well inside what one write_audio() call may hold.
+// 48 kHz / 16-bit: what most input devices deliver natively, and legal for PCM, -f FLAC and
+// -o Opus. The channel count follows the default input device, clamped to stereo. Each callback
+// carries one chunk's worth of frames, well inside what one write_audio() call may hold.
 static constexpr uint32_t CAPTURE_SAMPLE_RATE = 48000;
 static constexpr uint8_t CAPTURE_BIT_DEPTH = 16;
 static constexpr unsigned long CAPTURE_FRAMES_PER_BUFFER = CAPTURE_SAMPLE_RATE / 50;
@@ -273,9 +275,7 @@ private:
         if (time_info != nullptr && time_info->currentTime > 0 &&
             time_info->inputBufferAdcTime > 0 &&
             time_info->inputBufferAdcTime <= time_info->currentTime) {
-            int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                                 std::chrono::steady_clock::now().time_since_epoch())
-                                 .count();
+            int64_t now_us = SendspinClient::now_us();
             double age_us = (time_info->currentTime - time_info->inputBufferAdcTime) * 1000000.0;
             capture_us = now_us - static_cast<int64_t>(std::round(age_us));
         }
@@ -342,6 +342,7 @@ static void print_usage(const char* prog) {
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -u URL        Connect to a WebSocket URL (e.g. ws://192.168.1.10:8928/sendspin)\n");
     fprintf(stderr, "  -p PORT       Listen on PORT (default: %u)\n", DEFAULT_SENDSPIN_PORT);
+    fprintf(stderr, "  -f            Stream FLAC-encoded audio instead of PCM\n");
 #ifdef SENDSPIN_ENABLE_OPUS
     fprintf(stderr, "  -o            Stream Opus-encoded audio instead of PCM\n");
 #endif
@@ -391,10 +392,10 @@ int main(int argc, char* argv[]) {
     LogLevel log_level = LogLevel::INFO;
     std::string connect_url;
     uint16_t server_port = DEFAULT_SENDSPIN_PORT;
-    bool use_opus = false;
+    SendspinCodecFormat codec = SendspinCodecFormat::PCM;
     std::optional<double> line_sense_dbfs;
     int opt;
-    while ((opt = getopt(argc, argv, "u:p:os:l:vqh")) != -1) {
+    while ((opt = getopt(argc, argv, "u:p:fos:l:vqh")) != -1) {
         switch (opt) {
             case 'u':
                 connect_url = optarg;
@@ -406,9 +407,12 @@ int main(int argc, char* argv[]) {
                     return 1;
                 }
                 break;
+            case 'f':
+                codec = SendspinCodecFormat::FLAC;
+                break;
             case 'o':
 #ifdef SENDSPIN_ENABLE_OPUS
-                use_opus = true;
+                codec = SendspinCodecFormat::OPUS;
                 break;
 #else
                 fprintf(stderr, "-o needs a library built with SENDSPIN_ENABLE_OPUS\n");
@@ -485,12 +489,12 @@ int main(int argc, char* argv[]) {
     client.set_persistence_provider(&persistence_provider);
 
     // The config is the capture format of every stream the role opens. A 20 ms chunk is one
-    // legal Opus frame, so the default chunk duration serves both codecs.
+    // legal Opus frame, so the default chunk duration serves every codec.
     SourceRoleConfig source_config;
     source_config.sample_rate = CAPTURE_SAMPLE_RATE;
     source_config.channels = channels;
     source_config.bit_depth = CAPTURE_BIT_DEPTH;
-    source_config.codec = use_opus ? SendspinCodecFormat::OPUS : SendspinCodecFormat::PCM;
+    source_config.codec = codec;
     source_config.line_sense = line_sense_dbfs.has_value();
     auto& source = client.add_source(std::move(source_config));
 
@@ -542,34 +546,29 @@ int main(int argc, char* argv[]) {
             fprintf(stderr, ">>> High-performance networking released\n");
         }
 
-        void on_trust_changed(ConnectionTrust trust) override {
-            if (trust == ConnectionTrust::USER) {
-                fprintf(stderr, ">>> Trust: user (paired server)\n");
-            } else {
-                fprintf(stderr, ">>> Trust: none (unpaired)\n");
-            }
+        void on_pairing_attempt(std::string_view server_id) override {
+            fprintf(stderr, ">>> Pairing started with server: %.*s\n",
+                    static_cast<int>(server_id.size()), server_id.data());
         }
 
-        void on_pairing_started(const std::string& server_id) override {
-            fprintf(stderr, ">>> Pairing started with server: %s\n", server_id.c_str());
+        void on_paired(std::string_view server_id) override {
+            fprintf(stderr, ">>> Pairing succeeded with server: %.*s\n",
+                    static_cast<int>(server_id.size()), server_id.data());
         }
 
-        void on_pairing_succeeded(const std::string& server_id) override {
-            fprintf(stderr, ">>> Pairing succeeded with server: %s\n", server_id.c_str());
+        void on_pairing_aborted(std::string_view server_id,
+                                SendspinPairAbortReason reason) override {
+            fprintf(stderr, ">>> Pairing failed with server: %.*s (reason %d)\n",
+                    static_cast<int>(server_id.size()), server_id.data(), static_cast<int>(reason));
         }
 
-        void on_pairing_failed(const std::string& server_id,
-                               SendspinPairAbortReason reason) override {
-            fprintf(stderr, ">>> Pairing failed with server: %s (reason %d)\n", server_id.c_str(),
-                    static_cast<int>(reason));
-        }
-
-        void on_display_pairing_code(const std::string& code,
-                                     SendspinPairingCodeFormat /*format*/) override {
+        void on_pairing_code(std::string_view code, SendspinPairingCodeFormat /*format*/) override {
             // Only digits are offered. pairing.md "Pairing Code Presentation" asks for a 3-3
             // grouping; the separator is presentation only and never part of the code.
-            fprintf(stderr, "\n>>> Pairing code: %s-%s\n", code.substr(0, 3).c_str(),
-                    code.substr(3).c_str());
+            const std::string_view first = code.substr(0, 3);
+            const std::string_view second = code.substr(3);
+            fprintf(stderr, "\n>>> Pairing code: %.*s-%.*s\n", static_cast<int>(first.size()),
+                    first.data(), static_cast<int>(second.size()), second.data());
             fprintf(stderr, "    Enter this code on the server to finish pairing.\n\n");
         }
 
@@ -592,7 +591,9 @@ int main(int argc, char* argv[]) {
 
     // Start the server
     fprintf(stderr, "Starting Sendspin source client on port %u (%s)...\n", server_port,
-            use_opus ? "opus" : "pcm");
+            codec == SendspinCodecFormat::FLAC   ? "flac"
+            : codec == SendspinCodecFormat::OPUS ? "opus"
+                                                 : "pcm");
 
     if (!client.start()) {
         fprintf(stderr, "Failed to start server\n");
@@ -605,9 +606,9 @@ int main(int argc, char* argv[]) {
     // The pairing token carries the client_id and the Pairing PSK together. Paste it into a
     // server that asks for one to pair via the pairing_psk method; pairing with a code instead
     // needs nothing from here (the code is printed when the server starts that flow).
-    auto token = client.pairing_token();
+    const auto token = client.client_pairing_token();
     if (token.has_value()) {
-        fprintf(stderr, "Pairing token: %s\n", token->c_str());
+        fprintf(stderr, "Pairing token: %.*s\n", static_cast<int>(token->size()), token->data());
     }
 
 #ifdef SENDSPIN_HAS_MDNS
@@ -628,7 +629,7 @@ int main(int argc, char* argv[]) {
     // Auto-connect if a URL was provided via -u
     if (!connect_url.empty()) {
         fprintf(stderr, "Connecting to %s...\n", connect_url.c_str());
-        client.connect_to(connect_url);
+        client.connect_to(std::move(connect_url));
     }
 
     // Unpaired access stays off, so only a server this client has paired with can open the
@@ -639,8 +640,19 @@ int main(int argc, char* argv[]) {
     constexpr auto DROP_REPORT_INTERVAL = std::chrono::seconds(5);
     auto next_drop_report = std::chrono::steady_clock::now() + DROP_REPORT_INTERVAL;
     std::optional<bool> reported_signal;
+    std::optional<bool> reported_paired;
     while (running.load()) {
         client.loop();
+        // Read before is_connected() (see SendspinClient::is_paired()).
+        const bool paired = client.is_paired();
+        if (client.is_connected()) {
+            if (reported_paired != paired) {
+                reported_paired = paired;
+                fprintf(stderr, ">>> Session: %s\n", paired ? "paired" : "unpaired");
+            }
+        } else {
+            reported_paired.reset();
+        }
         if (line_sense_dbfs.has_value()) {
             bool present = capture.signal_present();
             if (reported_signal != present) {

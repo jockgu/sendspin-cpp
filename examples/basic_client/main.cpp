@@ -51,7 +51,12 @@
 #include "portaudio_sink.h"
 #endif
 
+#ifdef _WIN32
+#include "win_getopt.h"
+#include <conio.h>  // _kbhit, _getch
+#else
 #include <getopt.h>
+#endif
 
 #ifdef SENDSPIN_HAS_MDNS
 // IWYU pragma: begin_keep
@@ -70,7 +75,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -144,13 +152,32 @@ static std::atomic<bool> running{true};
 /// The pairing-window gesture and its cancellation, relayed from a signal handler: SIGUSR1 opens
 /// the window pairing.md "Pairing Window" gates every static_pairing_code attempt on, SIGUSR2
 /// closes it. A headless example has no button to press, and a flag is the one thing a signal
-/// handler may safely set.
+/// handler may safely set. Windows has no SIGUSR1/SIGUSR2, so console keys polled by the main
+/// loop stand in for them.
 static std::atomic<bool> window_gesture{false};
 static std::atomic<bool> window_cancel{false};
 
 static void signal_handler(int /*sig*/) {
     running.store(false);
 }
+
+#ifdef _WIN32
+static constexpr const char* WINDOW_GESTURE_HOW = "press 'p' in this console";
+static constexpr const char* WINDOW_CANCEL_HOW = "'c'";
+
+static void poll_window_keys() {
+    while (_kbhit() != 0) {
+        const int key = _getch();
+        if (key == 'p') {
+            window_gesture.store(true);
+        } else if (key == 'c') {
+            window_cancel.store(true);
+        }
+    }
+}
+#else
+static constexpr const char* WINDOW_GESTURE_HOW = "send SIGUSR1 to this process";
+static constexpr const char* WINDOW_CANCEL_HOW = "SIGUSR2";
 
 static void window_signal_handler(int sig) {
     if (sig == SIGUSR1) {
@@ -160,6 +187,9 @@ static void window_signal_handler(int sig) {
     }
 }
 
+static void poll_window_keys() {}
+#endif
+
 static void print_usage(const char* prog) {
     fprintf(stderr, "Usage: %s [options] [name]\n", prog);
     fprintf(stderr, "  name          Friendly name (default: \"Basic Client\")\n\n");
@@ -167,8 +197,9 @@ static void print_usage(const char* prog) {
     fprintf(stderr, "  -u URL        Connect to a WebSocket URL (e.g. ws://192.168.1.10:8928/sendspin)\n");
     fprintf(stderr, "  -p PORT       Listen on PORT (default: %u)\n", DEFAULT_SENDSPIN_PORT);
     fprintf(stderr, "  -s CODE       Offer the static pairing code CODE (8 digits) instead of\n");
-    fprintf(stderr, "                the dynamic one; SIGUSR1 is the pairing-window gesture and\n");
-    fprintf(stderr, "                SIGUSR2 cancels it\n");
+    fprintf(stderr, "                the dynamic one; for the pairing-window gesture, %s\n",
+            WINDOW_GESTURE_HOW);
+    fprintf(stderr, "                (%s cancels it)\n", WINDOW_CANCEL_HOW);
     fprintf(stderr, "  -a            Enable unpaired access, so a server can stream without\n");
     fprintf(stderr, "                pairing first\n");
     fprintf(stderr, "  -F            The server cannot set the volume, which starts at full scale\n");
@@ -203,8 +234,10 @@ int main(int argc, char* argv[]) {
     // Set up signal handler for clean shutdown
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
+#ifndef _WIN32
     std::signal(SIGUSR1, window_signal_handler);
     std::signal(SIGUSR2, window_signal_handler);
+#endif
 
     // Parse command line options
     LogLevel log_level = LogLevel::INFO;
@@ -343,32 +376,24 @@ int main(int argc, char* argv[]) {
     struct BasicPlayerListener : PlayerRoleListener {
 #ifdef BASIC_CLIENT_HAS_AUDIO_SINK
         PortAudioSink& sink;
-        PlayerRole& player;
-        BasicPlayerListener(PortAudioSink& s, PlayerRole& p) : sink(s), player(p) {}
+        explicit BasicPlayerListener(PortAudioSink& s) : sink(s) {}
 #endif
 
-        size_t on_audio_write(uint8_t* data, size_t length, uint32_t timeout_ms) override {
+        // The sink opens its PortAudio stream in each write's format.
+        size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& format,
+                               uint32_t timeout_ms) override {
 #ifdef BASIC_CLIENT_HAS_AUDIO_SINK
-            return sink.write(data, length, timeout_ms);
+            return sink.write(pcm, format, timeout_ms);
 #else
-            (void)data;
+            (void)format;
             (void)timeout_ms;
-            null_audio_total_bytes += length;
-            return length;
+            null_audio_total_bytes += pcm.size();
+            return pcm.size();
 #endif
         }
 
         void on_stream_start() override {
             fprintf(stderr, ">>> Stream started\n");
-#ifdef BASIC_CLIENT_HAS_AUDIO_SINK
-            auto& params = player.get_current_stream_params();
-            if (params.sample_rate.has_value() && params.channels.has_value() &&
-                params.bit_depth.has_value()) {
-                sink.configure(*params.sample_rate, *params.channels, *params.bit_depth);
-            } else {
-                fprintf(stderr, ">>> Stream params not yet available for PortAudio\n");
-            }
-#endif
         }
 
         void on_stream_end() override {
@@ -387,10 +412,11 @@ int main(int argc, char* argv[]) {
 
 #ifdef SENDSPIN_ENABLE_METADATA
     struct BasicMetadataListener : MetadataRoleListener {
-        void on_metadata(const ServerMetadataStateObject& md) override {
+        void on_track_metadata(const TrackMetadata& md) override {
             if (md.title.has_value()) {
-                fprintf(stderr, ">>> Metadata: %s - %s\n",
-                        md.artist.value_or("Unknown").c_str(), md.title->c_str());
+                const std::string_view artist = md.artist.value_or("Unknown");
+                fprintf(stderr, ">>> Metadata: %.*s - %.*s\n", static_cast<int>(artist.size()),
+                        artist.data(), static_cast<int>(md.title->size()), md.title->data());
             }
         }
     };
@@ -403,43 +429,39 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        void on_trust_changed(ConnectionTrust trust) override {
-            if (trust == ConnectionTrust::USER) {
-                fprintf(stderr, ">>> Trust: user (paired server)\n");
-            } else {
-                fprintf(stderr, ">>> Trust: none (unpaired)\n");
-            }
+        void on_pairing_attempt(std::string_view server_id) override {
+            fprintf(stderr, ">>> Pairing started with server: %.*s\n",
+                    static_cast<int>(server_id.size()), server_id.data());
         }
 
-        void on_pairing_started(const std::string& server_id) override {
-            fprintf(stderr, ">>> Pairing started with server: %s\n", server_id.c_str());
-        }
-
-        void on_pairing_succeeded(const std::string& server_id) override {
-            fprintf(stderr, ">>> Pairing succeeded with server: %s\n", server_id.c_str());
+        void on_paired(std::string_view server_id) override {
+            fprintf(stderr, ">>> Pairing succeeded with server: %.*s\n",
+                    static_cast<int>(server_id.size()), server_id.data());
             fprintf(stderr, "    Long-term record stored. Future connections from this server\n");
-            fprintf(stderr, "    will be trusted (ConnectionTrust::USER).\n");
+            fprintf(stderr, "    will be paired sessions.\n");
         }
 
-        void on_pairing_failed(const std::string& server_id,
-                               SendspinPairAbortReason reason) override {
-            fprintf(stderr, ">>> Pairing failed with server: %s (reason %d)\n", server_id.c_str(),
-                    static_cast<int>(reason));
+        void on_pairing_aborted(std::string_view server_id,
+                                SendspinPairAbortReason reason) override {
+            fprintf(stderr, ">>> Pairing failed with server: %.*s (reason %d)\n",
+                    static_cast<int>(server_id.size()), server_id.data(), static_cast<int>(reason));
         }
 
-        void on_display_pairing_code(const std::string& code,
-                                     SendspinPairingCodeFormat format) override {
+        void on_pairing_code(std::string_view code, SendspinPairingCodeFormat format) override {
             if (format == SendspinPairingCodeFormat::QR_CODE) {
                 // This example never offers qr_code (a terminal cannot render one), so a server
                 // can only select digits.
-                fprintf(stderr, "\n>>> Pairing token: %s\n", code.c_str());
+                fprintf(stderr, "\n>>> Pairing token: %.*s\n", static_cast<int>(code.size()),
+                        code.data());
                 fprintf(stderr, "    Scan or paste this into the server to finish pairing.\n\n");
                 return;
             }
             // pairing.md "Pairing Code Presentation" asks for a 3-3 grouping; the separator is
             // presentation only and never part of the code the operator types.
-            fprintf(stderr, "\n>>> Pairing code: %s-%s\n", code.substr(0, 3).c_str(),
-                    code.substr(3).c_str());
+            const std::string_view first = code.substr(0, 3);
+            const std::string_view second = code.substr(3);
+            fprintf(stderr, "\n>>> Pairing code: %.*s-%.*s\n", static_cast<int>(first.size()),
+                    first.data(), static_cast<int>(second.size()), second.data());
             fprintf(stderr, "    Enter this code on the server to finish pairing.\n\n");
         }
 
@@ -449,8 +471,9 @@ int main(int argc, char* argv[]) {
 
         void on_open_pairing_window() override {
             fprintf(stderr,
-                    "\n>>> Pairing window gesture required: send SIGUSR1 to this process to "
-                    "allow the attempt (SIGUSR2 cancels it).\n\n");
+                    "\n>>> Pairing window gesture required: %s to allow the attempt (%s "
+                    "cancels it).\n\n",
+                    WINDOW_GESTURE_HOW, WINDOW_CANCEL_HOW);
         }
 
         void on_close_pairing_window() override {
@@ -463,7 +486,7 @@ int main(int argc, char* argv[]) {
     };
 
 #ifdef BASIC_CLIENT_HAS_AUDIO_SINK
-    BasicPlayerListener player_listener(audio_sink, player);
+    BasicPlayerListener player_listener(audio_sink);
     audio_sink.on_frames_played = [&player](uint32_t frames, int64_t timestamp) {
         player.notify_audio_played(frames, timestamp);
     };
@@ -502,9 +525,9 @@ int main(int argc, char* argv[]) {
     // The pairing token carries the client_id and the Pairing PSK together. Paste it into a
     // server that asks for one to pair via the pairing_psk method; pairing with a code instead
     // needs nothing from here (the code is printed when the server starts that flow).
-    auto token = client.pairing_token();
+    const auto token = client.client_pairing_token();
     if (token.has_value()) {
-        fprintf(stderr, "Pairing token: %s\n", token->c_str());
+        fprintf(stderr, "Pairing token: %.*s\n", static_cast<int>(token->size()), token->data());
     }
 
 #ifdef SENDSPIN_HAS_MDNS
@@ -525,14 +548,16 @@ int main(int argc, char* argv[]) {
     // Auto-connect if a URL was provided via -u
     if (!connect_url.empty()) {
         fprintf(stderr, "Connecting to %s...\n", connect_url.c_str());
-        client.connect_to(connect_url);
+        client.connect_to(std::move(connect_url));
     }
 
     fprintf(stderr, "Press Ctrl+C to stop.\n\n");
 
     // Main loop
     int tick = 0;
+    std::optional<bool> reported_paired;
     while (running.load()) {
+        poll_window_keys();
         if (window_gesture.exchange(false)) {
             fprintf(stderr, ">>> Pairing window gesture received\n");
             client.confirm_pairing_window();
@@ -542,6 +567,16 @@ int main(int argc, char* argv[]) {
             client.cancel_pairing_window();
         }
         client.loop();
+        // Read before is_connected() (see SendspinClient::is_paired()).
+        const bool paired = client.is_paired();
+        if (client.is_connected()) {
+            if (reported_paired != paired) {
+                reported_paired = paired;
+                fprintf(stderr, ">>> Session: %s\n", paired ? "paired" : "unpaired");
+            }
+        } else {
+            reported_paired.reset();
+        }
 #ifdef BASIC_CLIENT_HAS_AUDIO_SINK
         // Sync audio sink volume periodically (catches all volume change sources)
         if (++tick % 25 == 0) {

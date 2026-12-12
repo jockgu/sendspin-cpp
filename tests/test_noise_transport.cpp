@@ -30,6 +30,7 @@
 #include "inbound_ring.h"
 #include "inbound_test_helpers.h"
 #include "lifecycle_test_fixtures.h"
+#include "log_capture.h"
 #include "loopback_connection.h"
 #include "crypto/keys.h"
 #include "noise_handshake.h"
@@ -78,6 +79,49 @@ extern "C" {
 
 using namespace sendspin;  // NOLINT(google-build-using-namespace): test-local convenience
 
+// Private access. Several tests reach a connection's noise_transport_ to make a transport send
+// directly (encrypt_in_place() among its calls), which no protocol-task step does on demand, and
+// to read what only the transport holds: send_buf_ (the bytes it staged, and their wipe),
+// is_send_desynced() and reasm_buf_, whose capacity is the only observable of the reassembly
+// growth policy and cap. NoiseSession's send_cipher_ is reached to exhaust the send nonce.
+
+namespace {
+
+/// A parsed copy of `json`, for send_json().
+JsonDocument json_doc(const std::string& json) {
+    JsonDocument doc;
+    deserializeJson(doc, json);
+    return doc;
+}
+
+/// A document send_json() serializes to exactly `len` (at least 2) bytes: a JSON string of 'A's.
+JsonDocument json_doc_of_length(size_t len) {
+    JsonDocument doc;
+    doc.set(std::string(len - 2, 'A'));
+    return doc;
+}
+
+/// An allocator that refuses every request, so a document built on it overflows, as one does when
+/// the arena's heap fallback fails.
+struct RefusingAllocator : ArduinoJson::Allocator {
+    void* allocate(size_t /*size*/) override { return nullptr; }
+    void deallocate(void* /*ptr*/) override {}
+    void* reallocate(void* /*ptr*/, size_t /*new_size*/) override { return nullptr; }
+};
+
+/// Pads `json` to exactly `size` bytes with an unrecognized field, which messaging.md "Forward
+/// compatibility" has the client ignore, inserted before the closing brace that sits
+/// `brace_from_end` bytes from the end.
+void pad_with_unknown_field(std::string& json, size_t size, size_t brace_from_end) {
+    const size_t field_overhead = std::string_view(R"(,"pad":"")").size();
+    ASSERT_LT(json.size() + field_overhead, size);
+    const size_t xs = size - json.size() - field_overhead;
+    json.insert(json.size() - brace_from_end, R"(,"pad":")" + std::string(xs, 'x') + "\"");
+    ASSERT_EQ(json.size(), size);
+}
+
+}  // namespace
+
 // ============================================================================
 // Suite-parameterized full handshake tests
 // ============================================================================
@@ -85,8 +129,9 @@ using namespace sendspin;  // NOLINT(google-build-using-namespace): test-local c
 TEST(NoiseHandshakeLoopback, KKpsk2ChaChaPoly_FullHandshake) {
     auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
     ASSERT_TRUE(r.has_value()) << "ChaChaPoly loopback handshake failed";
-    // The split() outcome has no public observable; the transport ciphers it installs are the
-    // state production code goes on to use.
+    // The split() outcome has no public observable; the transport ciphers it installs
+    // (NoiseSession's private send_cipher_ and recv_cipher_) are the state production code goes
+    // on to use.
     EXPECT_NE(r->responder_session->send_cipher_, nullptr);
     EXPECT_NE(r->responder_session->recv_cipher_, nullptr);
     EXPECT_NE(r->initiator.send_cs, nullptr);
@@ -99,7 +144,7 @@ TEST(NoiseHandshakeLoopback, KKpsk2ChaChaPoly_FullHandshake) {
 
 // raw_decrypt() (from noise_test_helpers.h) decrypts one frame using the initiator recv cipher.
 
-TEST(NoiseTransport, SendEncryptedText_SmallJson_ChaChaPoly) {
+TEST(NoiseTransport, SendJson_SmallJson_ChaChaPoly) {
     auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
     ASSERT_TRUE(r.has_value());
 
@@ -108,7 +153,7 @@ TEST(NoiseTransport, SendEncryptedText_SmallJson_ChaChaPoly) {
     conn.set_noise_session(std::move(r->responder_session));
 
     std::string json = "{\"type\":\"test\",\"value\":123}";
-    EXPECT_EQ(conn.send_encrypted_text(json), SsErr::OK);
+    EXPECT_EQ(conn.send_json(json_doc(json)), SsErr::OK);
 
     ASSERT_EQ(conn.sent_binary_.size(), 1u);
     const auto& ct = conn.sent_binary_[0];
@@ -122,26 +167,26 @@ TEST(NoiseTransport, SendEncryptedText_SmallJson_ChaChaPoly) {
     EXPECT_EQ(recovered, json);
 }
 
-// send_app_json routes plaintext before a transport session exists and encrypted afterwards, on
+// send_json routes plaintext before a transport session exists and encrypted afterwards, on
 // NoiseTransport::is_active(). The two frames below are the whole contract: the handshake leg
 // goes out in the clear, everything after it is a sealed frame.
-TEST(NoiseTransport, SendAppJson_RoutesRawBeforeSessionEncryptedAfter) {
+TEST(NoiseTransport, SendJson_RoutesRawBeforeSessionEncryptedAfter) {
     auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
     ASSERT_TRUE(r.has_value());
 
     TestConnection conn;
 
-    // Before a session: send_app_json must send a raw TEXT frame.
+    // Before a session: send_json must send a raw TEXT frame.
     const std::string pre = "{\"type\":\"client/init\"}";
-    EXPECT_EQ(conn.send_app_json(pre), SsErr::OK);
+    EXPECT_EQ(conn.send_json(json_doc(pre)), SsErr::OK);
     ASSERT_EQ(conn.sent_text_.size(), 1u);
     EXPECT_EQ(conn.sent_text_[0], pre);
     EXPECT_TRUE(conn.sent_binary_.empty());
 
-    // After installing a session: send_app_json must encrypt (binary frame), no new TEXT frame.
+    // After installing a session: send_json must encrypt (binary frame), no new TEXT frame.
     conn.set_noise_session(std::move(r->responder_session));
     const std::string post = "{\"type\":\"client/state\",\"value\":7}";
-    EXPECT_EQ(conn.send_app_json(post), SsErr::OK);
+    EXPECT_EQ(conn.send_json(json_doc(post)), SsErr::OK);
     EXPECT_EQ(conn.sent_text_.size(), 1u);  // unchanged
     ASSERT_EQ(conn.sent_binary_.size(), 1u);
 
@@ -160,8 +205,7 @@ TEST(NoiseTransport, ReceiveEncryptedBinary_JsonDispatch) {
     ASSERT_TRUE(r.has_value());
 
     TestConnection conn;
-    // The responder (client) recv cipher was not exposed in LoopbackResult;
-    // we'll use send_encrypted_text to produce a ciphertext and inject it back.
+    // The ciphertext is sealed with the initiator's send cipher, as the server would seal it.
 
     // Build a JSON frame: [0x00 | utf8(json)]
     std::string json = "{\"type\":\"server/play\"}";
@@ -210,19 +254,21 @@ TEST(NoiseHandshakeDriver, CounterpartyMismatchAborts) {
     rec.psk_id = psk_id_val;
     rec.psk = psk;
     rec.server_id = other_server.peer_id();  // bound to other_server
-    rs.store_record_superseding(std::move(rec), {});
+    rs.store_record_superseding(PairingRecord(rec), {});
 
     TestArena arena;
     NoiseHandshake nh(client_id, rs, NOISE_SUITE_CHACHAPOLY, arena);
+    std::optional<NoiseHandshakeResult> completed;
 
-    std::string client_init = nh.build_client_init();
+    std::string client_init(nh.build_client_init());
     std::string server_init_text = make_server_init(server_id.peer_id());
     std::string prologue_str = client_init + server_init_text;
     const uint8_t* prologue = reinterpret_cast<const uint8_t*>(prologue_str.data());
     size_t prologue_len = prologue_str.size();
 
     // server/init: NEED_MORE
-    auto r1 = nh.on_text_frame(server_init_text, [](const std::string&) { return true; });
+    auto r1 =
+        nh.on_text_frame(server_init_text, [](const JsonDocument&) { return true; }, completed);
     EXPECT_EQ(r1, HandshakeFrameResult::NEED_MORE);
 
     // The initiator uses the stored PSK, so only the counterparty binding differs.
@@ -236,7 +282,7 @@ TEST(NoiseHandshakeDriver, CounterpartyMismatchAborts) {
     std::string msg1_text = build_msg1_envelope(init_hs_raw, psk_id_val);
     ASSERT_FALSE(msg1_text.empty());
 
-    auto r2 = nh.on_text_frame(msg1_text, [](const std::string&) { return true; });
+    auto r2 = nh.on_text_frame(msg1_text, [](const JsonDocument&) { return true; }, completed);
     EXPECT_EQ(r2, HandshakeFrameResult::ABORT);
 }
 
@@ -273,17 +319,19 @@ Msg1Outcome run_msg1_with_payload(
         rec.psk_id = psk_id;
         rec.psk = psk;
         rec.server_id = server_id.peer_id();
-        rs.store_record_superseding(std::move(rec), {});
+        rs.store_record_superseding(PairingRecord(rec), {});
     }
 
     TestArena arena;
     NoiseHandshake nh(client_id, rs, NOISE_SUITE_CHACHAPOLY, arena);
-    const std::string client_init = nh.build_client_init();
+    std::optional<NoiseHandshakeResult> completed;
+    const std::string client_init(nh.build_client_init());
     const std::string server_init_text = make_server_init(server_id.peer_id());
     const std::string prologue_str = client_init + server_init_text;
 
-    EXPECT_EQ(nh.on_text_frame(server_init_text, [](const std::string&) { return true; }),
-              HandshakeFrameResult::NEED_MORE);
+    EXPECT_EQ(
+        nh.on_text_frame(server_init_text, [](const JsonDocument&) { return true; }, completed),
+        HandshakeFrameResult::NEED_MORE);
 
     NoiseHandshakeState* init_hs_raw = build_initiator(
         std::string(NOISE_SUITE_CHACHAPOLY), server_id.private_bytes.data(),
@@ -301,19 +349,20 @@ Msg1Outcome run_msg1_with_payload(
 
     Msg1Outcome outcome;
     std::string captured_msg2;
-    outcome.result = nh.on_text_frame(msg1_text, [&captured_msg2](const std::string& text) {
-        captured_msg2 = text;
-        return true;
-    });
+    outcome.result = nh.on_text_frame(
+        msg1_text,
+        [&captured_msg2](const JsonDocument& msg) {
+            captured_msg2 = to_text(msg);
+            return true;
+        },
+        completed);
     if (outcome.result != HandshakeFrameResult::COMPLETE) {
         return outcome;
     }
 
-    auto result = nh.take_result();
-    EXPECT_TRUE(result.has_value());
-    if (result.has_value()) {
-        outcome.category = result->resolved_psk.category;
-        EXPECT_NE(result->session, nullptr) << "a completed handshake must carry its session";
+    EXPECT_TRUE(completed.has_value());
+    if (completed.has_value()) {
+        outcome.category = completed->psk_category;
     }
 
     // The peer holds the PSK it referenced, so it can only read message 2 if the client bound the
@@ -364,6 +413,22 @@ TEST(NoiseHandshakeDriver, UnknownPskIdFallsBackToTheSentinelPsk) {
         EXPECT_EQ(outcome.category, PskCategory::SENTINEL) << "category " << category;
         EXPECT_FALSE(outcome.peer_read_msg2) << "category " << category;
     }
+
+    // An id longer than any psk_id is the same miss, though the record it extends is stored.
+    Msg1Outcome over_long = run_msg1_with_payload([](const std::string& psk_id) {
+        return R"({"psk_id":")" + psk_id + R"(x","psk_category":"lt"})";
+    });
+    EXPECT_EQ(over_long.result, HandshakeFrameResult::COMPLETE);
+    EXPECT_EQ(over_long.category, PskCategory::SENTINEL);
+    EXPECT_FALSE(over_long.peer_read_msg2);
+
+    // So is the stored id with more after a NUL: the id is read at its full length.
+    Msg1Outcome nul_suffixed = run_msg1_with_payload([](const std::string& psk_id) {
+        return R"({"psk_id":")" + psk_id + R"(\u0000x","psk_category":"lt"})";
+    });
+    EXPECT_EQ(nul_suffixed.result, HandshakeFrameResult::COMPLETE);
+    EXPECT_EQ(nul_suffixed.category, PskCategory::SENTINEL);
+    EXPECT_FALSE(nul_suffixed.peer_read_msg2);
 }
 
 // messaging.md "noise/handshake": the payload declares which category the referenced PSK is used
@@ -379,6 +444,8 @@ TEST(NoiseHandshakeDriver, Msg1PayloadPskCategoryIsValidated) {
     };
     const Row rows[] = {
         {"code outside the defined set", R"(,"psk_category":"xx")", HandshakeFrameResult::ABORT},
+        {"a defined code with more after a NUL", R"(,"psk_category":"lt\u0000x")",
+         HandshakeFrameResult::ABORT},
         {"no psk_category at all", "", HandshakeFrameResult::ABORT},
         // Control: the category the client actually holds the psk_id in resolves to the record,
         // and the peer that sent message 1 can read the message 2 that comes back.
@@ -401,39 +468,104 @@ TEST(NoiseHandshakeDriver, Msg1PayloadPskCategoryIsValidated) {
 }
 
 // messaging.md "server/error": the server sends it in place of server/init when it cannot accept
-// our client/init, then closes. The handshake aborts, and the reason it carries is logged rather
-// than the frame being treated as an unparseable server/init.
+// our client/init, then closes. The handshake aborts, and the reason it carries is kept as one of
+// the reasons the spec defines, any other text (or none) as UNKNOWN, rather than the frame being
+// treated as an unparseable server/init.
 TEST(NoiseHandshakeDriver, ServerErrorWhileAwaitingServerInitAborts) {
-    Identity client_id = Identity::generate().value();
-    RecordStore rs(nullptr);
+    struct Row {
+        const char* frame;
+        std::optional<ServerErrorReason> expected;
+    };
+    const Row rows[] = {
+        {R"({"type":"server/error","payload":{"reason":"unsupported_version"}})",
+         ServerErrorReason::UNSUPPORTED_VERSION},
+        {R"({"type":"server/error","payload":{"reason":"unsupported_suite"}})",
+         ServerErrorReason::UNSUPPORTED_SUITE},
+        {R"({"type":"server/error","payload":{"reason":"malformed"}})",
+         ServerErrorReason::MALFORMED},
+        {R"({"type":"server/error","payload":{"reason":"Malformed"}})", ServerErrorReason::UNKNOWN},
+        {R"({"type":"server/error","payload":{"reason":"malformed\u0000x"}})",
+         ServerErrorReason::UNKNOWN},
+        {R"({"type":"server/error","payload":{"reason":7}})", ServerErrorReason::UNKNOWN},
+        {R"({"type":"server/error","payload":{}})", ServerErrorReason::UNKNOWN},
+        // Control: an abort on a frame that is not a server/error leaves no reason to report, so
+        // the connection does not attribute a generic failure to the server.
+        {R"({"type":"server/init","payload":{"version":99}})", std::nullopt},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.frame);
+        Identity client_id = Identity::generate().value();
+        RecordStore rs(nullptr);
 
-    TestArena arena;
-    NoiseHandshake nh(client_id, rs, NOISE_SUITE_CHACHAPOLY, arena);
-    nh.build_client_init();
+        TestArena arena;
+        NoiseHandshake nh(client_id, rs, NOISE_SUITE_CHACHAPOLY, arena);
+        std::optional<NoiseHandshakeResult> completed;
+        nh.build_client_init();
 
-    auto r = nh.on_text_frame(R"({"type":"server/error","payload":{"reason":"unsupported_suite"}})",
-                              [](const std::string&) { return true; });
-    EXPECT_EQ(r, HandshakeFrameResult::ABORT);
-    EXPECT_EQ(nh.server_error_reason(), "unsupported_suite");
+        auto r = nh.on_text_frame(row.frame, [](const JsonDocument&) { return true; }, completed);
+        EXPECT_EQ(r, HandshakeFrameResult::ABORT);
+        EXPECT_EQ(nh.server_error_reason(), row.expected);
+    }
 }
 
-// Control: the same abort from a frame that is not a server/error leaves no reason to report, so
-// the connection does not attribute a generic failure to the server.
-TEST(NoiseHandshakeDriver, AbortWithoutServerErrorReportsNoReason) {
-    Identity client_id = Identity::generate().value();
-    RecordStore rs(nullptr);
+// The handshake's frames are unauthenticated, so the text it logs from them, an unexpected type
+// or a server/error reason, is cut to PEER_TEXT_LOG_BYTES.
+TEST(NoiseHandshakeDriver, UnexpectedPeerTextIsLoggedOnlyUpToTheBound) {
+    const std::string text(4 * PEER_TEXT_LOG_BYTES, 'x');
+    struct Row {
+        const char* name;
+        std::string frame;
+    };
+    const Row rows[] = {
+        {"an unexpected type", R"({"type":")" + text + R"(","payload":{}})"},
+        {"a server/error reason",
+         R"({"type":"server/error","payload":{"reason":")" + text + R"("}})"},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        Identity client_id = Identity::generate().value();
+        RecordStore rs(nullptr);
+        TestArena arena;
+        NoiseHandshake nh(client_id, rs, NOISE_SUITE_CHACHAPOLY, arena);
+        std::optional<NoiseHandshakeResult> completed;
+        nh.build_client_init();
 
-    TestArena arena;
-    NoiseHandshake nh(client_id, rs, NOISE_SUITE_CHACHAPOLY, arena);
-    nh.build_client_init();
-
-    auto r = nh.on_text_frame(R"({"type":"server/init","payload":{"version":99}})",
-                              [](const std::string&) { return true; });
-    EXPECT_EQ(r, HandshakeFrameResult::ABORT);
-    EXPECT_TRUE(nh.server_error_reason().empty());
+        StderrCapture capture;
+        EXPECT_EQ(nh.on_text_frame(row.frame, [](const JsonDocument&) { return true; }, completed),
+                  HandshakeFrameResult::ABORT);
+        const std::string log = capture.release();
+        EXPECT_NE(log.find(text.substr(0, PEER_TEXT_LOG_BYTES)), std::string::npos)
+            << "Control: the text is logged at all: " << log;
+        EXPECT_EQ(log.find(text.substr(0, PEER_TEXT_LOG_BYTES + 1)), std::string::npos) << log;
+    }
 }
 
-// The same frame after server/init, while the client is waiting for Noise message 1, is refused
+// A noise/handshake data field longer than any message 1 the client could read is refused before
+// its buffer is allocated, so a pre-admission frame cannot make the client hold a peer-sized decode
+// buffer.
+TEST(NoiseHandshakeDriver, HandshakeDataLongerThanAMsg1IsRefused) {
+    struct Row {
+        const char* name;
+        size_t bytes;
+        bool accepted;
+    };
+    const Row rows[] = {
+        {"Control: longest-msg1", MAX_HANDSHAKE_MSG1_BYTES, true},
+        {"one-byte-over", MAX_HANDSHAKE_MSG1_BYTES + 1, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        const std::vector<uint8_t> bytes(row.bytes, 0x5A);
+        const std::string frame = R"({"type":"noise/handshake","payload":{"data":")" +
+                                  b64url_encode(bytes.data(), bytes.size()) + R"("}})";
+        JsonDocument doc;
+        ASSERT_EQ(deserializeJson(doc, frame), DeserializationError::Ok);
+        EXPECT_EQ(read_noise_handshake_data(doc.as<JsonObjectConst>(), "test").has_value(),
+                  row.accepted);
+    }
+}
+
+// A server/error after server/init, while the client is waiting for Noise message 1, is refused
 // the same way instead of being read as a handshake message.
 TEST(NoiseHandshakeDriver, ServerErrorWhileAwaitingMsg1Aborts) {
     Identity client_id = Identity::generate().value();
@@ -442,33 +574,45 @@ TEST(NoiseHandshakeDriver, ServerErrorWhileAwaitingMsg1Aborts) {
 
     TestArena arena;
     NoiseHandshake nh(client_id, rs, NOISE_SUITE_CHACHAPOLY, arena);
+    std::optional<NoiseHandshakeResult> completed;
     nh.build_client_init();
     ASSERT_EQ(nh.on_text_frame(make_server_init(server_id.peer_id()),
-                               [](const std::string&) { return true; }),
+                               [](const JsonDocument&) { return true; }, completed),
               HandshakeFrameResult::NEED_MORE);
 
     auto r = nh.on_text_frame(R"({"type":"server/error","payload":{"reason":"malformed"}})",
-                              [](const std::string&) { return true; });
+                              [](const JsonDocument&) { return true; }, completed);
     EXPECT_EQ(r, HandshakeFrameResult::ABORT);
-    EXPECT_EQ(nh.server_error_reason(), "malformed");
+    EXPECT_EQ(nh.server_error_reason(), ServerErrorReason::MALFORMED);
 }
 
-// A server/init is accepted only when its type, its server_id and its version are all usable:
-// the server_id names the key and goes into the prologue, so both are checked before the
-// handshake reads a Noise byte (connection.md "Handshake").
+// A server/init is accepted only when its type, its server_id, its version and its length are all
+// usable: the server_id names the key and the frame goes into the prologue, so each is checked
+// before the handshake reads a Noise byte (connection.md "Handshake").
 TEST(NoiseHandshakeDriver, ServerInitIsRefusedUnlessWellFormed) {
-    enum class ServerId : uint8_t { REAL, TOO_LONG, NON_CANONICAL };
+    enum class ServerId : uint8_t { REAL, TOO_LONG, NON_CANONICAL, NUL_SUFFIXED };
     struct Row {
         const char* name;
-        const char* type;
+        std::string_view type;
         ServerId server_id;
         int version;
         HandshakeFrameResult expected;
+        size_t padded_to{0};  // the frame's length after an unknown top-level field, 0 for none
     };
     const Row rows[] = {
+        // The prologue keeps at most MAX_SERVER_INIT_BYTES of server/init.
+        {"longer than the prologue keeps", "server/init", ServerId::REAL, 1,
+         HandshakeFrameResult::ABORT, MAX_SERVER_INIT_BYTES + 1},
+        {"Control: exactly as long as the prologue keeps", "server/init", ServerId::REAL, 1,
+         HandshakeFrameResult::NEED_MORE, MAX_SERVER_INIT_BYTES},
         // The payload is the control's, so only the type field can produce the abort: a frame
         // whose payload would pass must still be refused for arriving under another type.
         {"another envelope type", "wrong/type", ServerId::REAL, 1, HandshakeFrameResult::ABORT},
+        // A field is read at its full length, so a NUL cannot cut it back to an acceptable value.
+        {"the right type with more after a NUL", std::string_view("server/init\0x", 13),
+         ServerId::REAL, 1, HandshakeFrameResult::ABORT},
+        {"the server_id with more after a NUL", "server/init", ServerId::NUL_SUFFIXED, 1,
+         HandshakeFrameResult::ABORT},
         // A peer id is PEER_ID_SIZE characters of base64url; anything else cannot name a key.
         {"server_id of the wrong length", "server/init", ServerId::TOO_LONG, 1,
          HandshakeFrameResult::ABORT},
@@ -489,6 +633,7 @@ TEST(NoiseHandshakeDriver, ServerInitIsRefusedUnlessWellFormed) {
 
         TestArena arena;
         NoiseHandshake nh(client_id, rs, NOISE_SUITE_CHACHAPOLY, arena);
+        std::optional<NoiseHandshakeResult> completed;
         nh.build_client_init();
 
         std::string peer_id = server_id.peer_id();
@@ -496,9 +641,16 @@ TEST(NoiseHandshakeDriver, ServerInitIsRefusedUnlessWellFormed) {
             peer_id = std::string(PEER_ID_SIZE + 2, 'A');
         } else if (row.server_id == ServerId::NON_CANONICAL) {
             peer_id = non_canonical_spelling(peer_id);
+        } else if (row.server_id == ServerId::NUL_SUFFIXED) {
+            peer_id += std::string("\0x", 2);
         }
-        EXPECT_EQ(nh.on_text_frame(make_server_init(peer_id, row.version, row.type),
-                                   [](const std::string&) { return true; }),
+        std::string frame = make_server_init(peer_id, row.version, row.type);
+        if (row.padded_to != 0) {
+            // Inside the payload, whose closing brace precedes the envelope's.
+            pad_with_unknown_field(frame, row.padded_to, 2);
+            ASSERT_FALSE(HasFatalFailure());
+        }
+        EXPECT_EQ(nh.on_text_frame(frame, [](const JsonDocument&) { return true; }, completed),
                   row.expected);
     }
 }
@@ -615,7 +767,7 @@ TEST(FragmentSequence, CompleteMessageCarriesTheRingItemOnlyWhenItIsTheReceivedF
          {MSG_TYPE_FRAGMENT, FRAGMENT_FLAG_LAST, 0x02},
          SendspinConnection::InboundDispatch::BINARY, false},
         {"single-frame empty JSON body", {}, {MSG_TYPE_JSON_BODY},
-         SendspinConnection::InboundDispatch::NONE, true},
+         SendspinConnection::InboundDispatch::JSON, true},
     };
 
     int sentinel_storage = 0;
@@ -832,6 +984,7 @@ TEST(FragmentSequence, ReassemblyBufferNeverGrowsPastTheCap) {
     // sizes: the largest message the cap admits arrives one small fragment past a buffer that is
     // already nearly a full MAX_REASSEMBLED_MESSAGE_BYTES, which is where an unclamped double
     // reserves ~2 MiB (~3 MiB in flight while the realloc copies), times MAX_OPEN_CONNECTIONS.
+    // The dispatched message is the same either way, so the buffer's capacity is what is read.
     auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
     ASSERT_TRUE(r.has_value());
     FragmentReceiver rx(*r);
@@ -969,7 +1122,7 @@ TEST(NoiseTransportDispatch, HandshakeAbortClosesConnection) {
 // cipher (advances its nonce).
 
 /// Split a type-prefixed plaintext into wire fragment frames, per messaging.md
-/// "Fragmentation" and matching NoiseTransport::fragment_and_send_locked().
+/// "Fragmentation", as a server sends a message longer than one frame.
 static std::vector<std::vector<uint8_t>> server_fragment_frames(
     const std::vector<uint8_t>& plaintext) {
     std::vector<std::vector<uint8_t>> frames;
@@ -1092,6 +1245,34 @@ TEST(NoiseTransport, TamperedCiphertextClosesConnection) {
     EXPECT_TRUE(conn.sent_binary_.empty());
 }
 
+// messaging.md "Binary Message ID Structure": an authentic message whose plaintext is empty is a
+// protocol error, closed silently. Control: a plaintext of its ID byte alone is a message, handed
+// on for its role to judge.
+TEST(NoiseTransport, AnEmptyPlaintextClosesSilently) {
+    struct Row {
+        const char* name;
+        std::vector<uint8_t> plaintext;
+        bool closes;
+    };
+    const Row rows[] = {
+        {"empty plaintext", {}, true},
+        {"Control: the ID byte alone", {SENDSPIN_BINARY_PLAYER_AUDIO}, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
+        ASSERT_TRUE(r.has_value());
+        FragmentReceiver rx(*r);
+
+        rx.inject(row.plaintext);
+
+        EXPECT_EQ(rx.closed(), row.closes);
+        EXPECT_EQ(rx.binary_dispatched_ + rx.json_dispatched_, row.closes ? 0 : 1);
+        EXPECT_TRUE(rx.conn_.disconnect_calls_.empty()) << "the close must be silent";
+        EXPECT_TRUE(rx.conn_.sent_binary_.empty());
+    }
+}
+
 // connection.md "Failure Handling": a cleartext message after the switch to transport mode is a
 // silent failure, even one that would be valid JSON.
 TEST(NoiseTransport, CleartextFrameInTransportModeClosesSilently) {
@@ -1113,106 +1294,9 @@ TEST(NoiseTransport, CleartextFrameInTransportModeClosesSilently) {
 }
 
 // ============================================================================
-// Fragmentation threshold: exactly at and one byte over MAX_TRANSPORT_PLAINTEXT
-// ============================================================================
-
-TEST(NoiseTransport, FragmentBoundaryExactLimit) {
-    auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
-    ASSERT_TRUE(r.has_value());
-
-    TestConnection conn;
-    conn.set_noise_session(std::move(r->responder_session));
-
-    // plaintext = [0x00] + json, and MAX_TRANSPORT_PLAINTEXT (65519) counts the type byte.
-    const size_t maxp = static_cast<size_t>(MAX_TRANSPORT_PLAINTEXT);
-    constexpr size_t TAG = 16;  // AEAD tag appended to every frame's plaintext
-
-    // json of (maxp - 1) bytes -> plaintext exactly maxp -> a single (unfragmented) frame.
-    EXPECT_EQ(conn.send_encrypted_text(std::string(maxp - 1, 'A')), SsErr::OK);
-    ASSERT_EQ(conn.sent_binary_.size(), 1u);
-    EXPECT_EQ(conn.sent_binary_[0].size(), maxp + TAG);
-
-    conn.sent_binary_.clear();
-
-    // json of maxp bytes -> plaintext (maxp + 1) -> exactly two frames.
-    //
-    // Assert each frame's exact size, not just the frame count: the split point is wire format
-    // (messaging.md "Fragmentation"), so an off-by-one in fragment_and_send_locked's
-    // first_cap/cont_cap would still emit two frames that this transport happily reassembles,
-    // while a conforming peer would disagree about where the boundary falls.
-    //
-    // First frame is [1, flags, orig_type, data[:first_cap]], so its plaintext fills the cap
-    // exactly at 3 + (maxp - 3) == maxp. That leaves data_len - (maxp - 3) == 3 bytes for the
-    // continuation frame, whose plaintext is [1, flags, those 3 bytes] == 5 bytes.
-    EXPECT_EQ(conn.send_encrypted_text(std::string(maxp, 'A')), SsErr::OK);
-    ASSERT_EQ(conn.sent_binary_.size(), 2u);
-    EXPECT_EQ(conn.sent_binary_[0].size(), maxp + TAG)
-        << "first fragment must fill MAX_TRANSPORT_PLAINTEXT exactly";
-    EXPECT_EQ(conn.sent_binary_[1].size(), 5u + TAG)
-        << "continuation must carry exactly the bytes the first frame's cap left over";
-
-    conn.sent_binary_.clear();
-
-    // One byte further: the continuation grows by exactly one, confirming the leftover tracks
-    // data_len rather than the frame count staying coincidentally right.
-    EXPECT_EQ(conn.send_encrypted_text(std::string(maxp + 1, 'A')), SsErr::OK);
-    ASSERT_EQ(conn.sent_binary_.size(), 2u);
-    EXPECT_EQ(conn.sent_binary_[0].size(), maxp + TAG);
-    EXPECT_EQ(conn.sent_binary_[1].size(), 6u + TAG);
-}
-
-// The frame sizes above pin where the split falls, but not what the header bytes are. Decrypt the
-// emitted frames and assert the layout messaging.md "Fragmentation" specifies, byte by byte, so a
-// transposed flags/orig_type or a wrong flag bit fails a layout test rather than showing up as an
-// unrelated failure elsewhere.
-TEST(NoiseTransport, FragmentHeaderBytesMatchTheWireFormat) {
-    auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
-    ASSERT_TRUE(r.has_value());
-
-    TestConnection conn;
-    conn.set_noise_session(std::move(r->responder_session));
-
-    const size_t maxp = static_cast<size_t>(MAX_TRANSPORT_PLAINTEXT);
-    const size_t first_cap = maxp - 3;
-    const size_t cont_cap = maxp - 2;
-
-    // One byte past what two frames carry, so there is a first, a middle and a last fragment and
-    // every flags combination the send path emits appears exactly once.
-    const std::string json(first_cap + cont_cap + 1, 'A');
-    ASSERT_EQ(conn.send_encrypted_text(json), SsErr::OK);
-    ASSERT_EQ(conn.sent_binary_.size(), 3u);
-
-    std::vector<std::vector<uint8_t>> frames;
-    for (const auto& ct : conn.sent_binary_) {
-        auto pt = raw_decrypt(r->initiator.recv_cs, ct);
-        ASSERT_FALSE(pt.empty());
-        frames.push_back(std::move(pt));
-    }
-
-    // First fragment: [1][FIRST][orig_type][data...]
-    EXPECT_EQ(frames[0][0], MSG_TYPE_FRAGMENT);
-    EXPECT_EQ(frames[0][1], FRAGMENT_FLAG_FIRST) << "the first fragment sets bit 1 and not bit 0";
-    EXPECT_EQ(frames[0][2], MSG_TYPE_JSON_BODY) << "orig_type is byte 2, after the flags";
-    EXPECT_EQ(frames[0][3], 'A') << "the data starts at byte 3";
-    EXPECT_EQ(frames[0].size(), 3 + first_cap);
-
-    // Middle fragment: [1][0][data...], no orig_type.
-    EXPECT_EQ(frames[1][0], MSG_TYPE_FRAGMENT);
-    EXPECT_EQ(frames[1][1], 0u) << "a middle fragment is neither first nor last";
-    EXPECT_EQ(frames[1][2], 'A') << "a continuation's data starts at byte 2";
-    EXPECT_EQ(frames[1].size(), 2 + cont_cap) << "a middle fragment fills cont_cap";
-
-    // Last fragment: [1][LAST][data...]
-    EXPECT_EQ(frames[2][0], MSG_TYPE_FRAGMENT);
-    EXPECT_EQ(frames[2][1], FRAGMENT_FLAG_LAST) << "the last fragment sets bit 0 and not bit 1";
-    EXPECT_EQ(frames[2][2], 'A');
-    EXPECT_EQ(frames[2].size(), 3u);
-}
-
-// ============================================================================
-// send_buf_ growth: the reused non-fragmented send buffer grows on demand instead of a fixed
-// MAX_TRANSPORT_PLAINTEXT + 16 allocation. There is no accessor for its capacity, so these
-// exercise growth indirectly: a sequence of increasing sizes (including a shrink back down,
+// send_buf_ growth: the reused send buffer grows on demand instead of a fixed
+// MAX_TRANSPORT_PLAINTEXT + 16 allocation. There is no accessor for its capacity, so this
+// exercises growth indirectly: a sequence of increasing sizes (including a shrink back down,
 // which must not lose or corrupt data) and the exact MAX_TRANSPORT_PLAINTEXT boundary, all
 // round-tripping through encrypt/decrypt correctly on one shared transport instance.
 // ============================================================================
@@ -1226,19 +1310,16 @@ TEST(NoiseTransport, SendJson_GrowingSizesRoundTrip) {
 
     const size_t maxp = static_cast<size_t>(MAX_TRANSPORT_PLAINTEXT);
     // json length -> plaintext length (1 + json length) stays <= maxp for every size here, so
-    // every send takes the single-frame (non-fragmented, send_buf_-backed) path. Includes a
-    // shrink (8192 -> 64) to confirm a smaller send after a large one still works correctly.
-    const size_t json_lens[] = {0, 1, 64, 200, 2000, 8192, 64, maxp - 1};
+    // every send is one frame staged in send_buf_. Includes a shrink (8192 -> 64) to confirm a
+    // smaller send after a large one still works correctly.
+    const size_t json_lens[] = {2, 64, 200, 2000, 8192, 64, maxp - 1};
 
     for (size_t json_len : json_lens) {
-        std::string json;
-        json.reserve(json_len);
-        for (size_t i = 0; i < json_len; ++i) {
-            json.push_back(static_cast<char>('a' + (i % 26)));
-        }
+        const std::string json = '"' + std::string(json_len - 2, 'A') + '"';
 
         conn.sent_binary_.clear();
-        ASSERT_EQ(conn.send_encrypted_text(json), SsErr::OK) << "json_len=" << json_len;
+        ASSERT_EQ(conn.send_json(json_doc_of_length(json_len)), SsErr::OK)
+            << "json_len=" << json_len;
         ASSERT_EQ(conn.sent_binary_.size(), 1u) << "json_len=" << json_len;
 
         auto pt = raw_decrypt(r->initiator.recv_cs, conn.sent_binary_[0]);
@@ -1249,73 +1330,6 @@ TEST(NoiseTransport, SendJson_GrowingSizesRoundTrip) {
     }
 }
 
-TEST(NoiseTransport, SendBinary_GrowingSizesUpToMaxTransportPlaintextRoundTrip) {
-    auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
-    ASSERT_TRUE(r.has_value());
-
-    TestConnection conn;
-    conn.set_noise_session(std::move(r->responder_session));
-
-    const size_t maxp = static_cast<size_t>(MAX_TRANSPORT_PLAINTEXT);
-    // Total length including the leading type byte; maxp is the largest size the non-fragmented
-    // send_binary path ever handles (see send_binary's doc comment).
-    const size_t lens[] = {1, 32, 512, 4096, maxp};
-
-    for (size_t len : lens) {
-        std::vector<uint8_t> data(len);
-        data[0] = SENDSPIN_BINARY_PLAYER_AUDIO;  // arbitrary non-JSON role type byte
-        for (size_t i = 1; i < len; ++i) {
-            data[i] = static_cast<uint8_t>(i);
-        }
-
-        conn.sent_binary_.clear();
-        ASSERT_EQ(conn.test_send_binary(data.data(), data.size()), SsErr::OK) << "len=" << len;
-        ASSERT_EQ(conn.sent_binary_.size(), 1u) << "len=" << len;
-
-        auto pt = raw_decrypt(r->initiator.recv_cs, conn.sent_binary_[0]);
-        ASSERT_EQ(pt.size(), len) << "len=" << len;
-        EXPECT_EQ(pt, data) << "len=" << len;
-    }
-}
-
-TEST(NoiseTransport, SendBinaryRejectsTheFragmentMessageType) {
-    // messaging.md "Fragmentation" reserves ID 1 for the transport and forbids it as an
-    // orig_type, so a role message may never claim it. Nothing reaches the wire.
-    auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
-    ASSERT_TRUE(r.has_value());
-
-    TestConnection conn;
-    conn.set_noise_session(std::move(r->responder_session));
-
-    const std::vector<uint8_t> fragment_typed = {MSG_TYPE_FRAGMENT, 0xAA, 0xBB};
-    EXPECT_EQ(conn.test_send_binary(fragment_typed.data(), fragment_typed.size()), SsErr::FAIL);
-    EXPECT_TRUE(conn.sent_binary_.empty());
-
-    // Control: the same payload behind a role type byte is sent.
-    const std::vector<uint8_t> role_typed = {SENDSPIN_BINARY_PLAYER_AUDIO, 0xAA, 0xBB};
-    EXPECT_EQ(conn.test_send_binary(role_typed.data(), role_typed.size()), SsErr::OK);
-    EXPECT_EQ(conn.sent_binary_.size(), 1u);
-}
-
-TEST(NoiseTransport, SendBinaryRejectsAnEmptyPayload) {
-    // A zero-length binary message has no type byte, so there is nothing to check ID 1 against
-    // and nothing for a receiver to route. It is refused before the type read rather than sealed
-    // and put on the wire.
-    auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
-    ASSERT_TRUE(r.has_value());
-
-    TestConnection conn;
-    conn.set_noise_session(std::move(r->responder_session));
-
-    const std::vector<uint8_t> payload = {SENDSPIN_BINARY_PLAYER_AUDIO};
-    EXPECT_EQ(conn.test_send_binary(payload.data(), 0), SsErr::FAIL);
-    EXPECT_TRUE(conn.sent_binary_.empty()) << "an empty binary message reached the wire";
-
-    // Control: the same buffer with its one byte counted is sent.
-    EXPECT_EQ(conn.test_send_binary(payload.data(), payload.size()), SsErr::OK);
-    EXPECT_EQ(conn.sent_binary_.size(), 1u);
-}
-
 TEST(NoiseTransport, SendsBeforeTheSessionExistsReportInvalidState) {
     // Every transport send is guarded on is_active(): with no session installed there is no
     // cipher to seal with, and the caller is told the state is wrong rather than having its
@@ -1324,10 +1338,16 @@ TEST(NoiseTransport, SendsBeforeTheSessionExistsReportInvalidState) {
     TestConnection conn;
     TestOutboundRing lent(64);
 
+    // A refused JSON message is wiped where it was staged: it may carry key material
+    // (client/pair-finalize), which a successful send would have encrypted over.
     const std::string json = R"({"type":"client/state"})";
-    EXPECT_EQ(conn.send_encrypted_text(json), SsErr::INVALID_STATE);
+    char* staged = conn.noise_transport_.stage_json(json.size());
+    ASSERT_NE(staged, nullptr);
+    std::memcpy(staged, json.data(), json.size());
+    EXPECT_EQ(conn.noise_transport_.send_staged_json(json.size()), SsErr::INVALID_STATE);
+    EXPECT_EQ(std::string(staged, json.size()), std::string(json.size(), '\0'))
+        << "the refused message was left staged";
     const std::vector<uint8_t> payload = {SENDSPIN_BINARY_PLAYER_AUDIO, 0x01};
-    EXPECT_EQ(conn.test_send_binary(payload.data(), payload.size()), SsErr::INVALID_STATE);
     void* refused = lent.take_filled(payload);
     ASSERT_NE(refused, nullptr);
     EXPECT_EQ(conn.send_app_binary_lent(lent.ring, refused, lent.capacity, payload.size()),
@@ -1336,16 +1356,15 @@ TEST(NoiseTransport, SendsBeforeTheSessionExistsReportInvalidState) {
     EXPECT_TRUE(conn.sent_text_.empty()) << "a lent message went out in the clear";
     EXPECT_EQ(lent.free_items(), OUTBOUND_RING_ITEM_COUNT) << "the refused item was not returned";
 
-    // Control: with a session installed the same three calls seal and send.
+    // Control: with a session installed the same two calls seal and send.
     auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
     ASSERT_TRUE(r.has_value());
     conn.set_noise_session(std::move(r->responder_session));
-    EXPECT_EQ(conn.send_encrypted_text(json), SsErr::OK);
-    EXPECT_EQ(conn.test_send_binary(payload.data(), payload.size()), SsErr::OK);
+    EXPECT_EQ(conn.send_json(json_doc(json)), SsErr::OK);
     void* sent = lent.take_filled(payload);
     ASSERT_NE(sent, nullptr);
     EXPECT_EQ(conn.send_app_binary_lent(lent.ring, sent, lent.capacity, payload.size()), SsErr::OK);
-    EXPECT_EQ(conn.sent_binary_.size(), 3u);
+    EXPECT_EQ(conn.sent_binary_.size(), 2u);
     EXPECT_EQ(lent.free_items(), OUTBOUND_RING_ITEM_COUNT);
 }
 
@@ -1374,7 +1393,7 @@ TEST(NoiseTransport, EncryptInPlaceRefusesMissingTagRoomAndMarksAFailedEncrypt) 
         ASSERT_TRUE(r.has_value());
         NoiseCipherState* send_cs = r->responder_session->send_cipher_;
         NoiseTransport transport;
-        transport.activate(std::move(r->responder_session));
+        transport.activate(std::move(*r->responder_session));
         if (row.c == Case::NONCE_EXHAUSTED) {
             ASSERT_EQ(noise_cipherstate_set_nonce(send_cs, UINT64_MAX), NOISE_ERROR_NONE);
         }
@@ -1407,15 +1426,21 @@ TEST(NoiseTransport, EncryptInPlaceRefusesMissingTagRoomAndMarksAFailedEncrypt) 
 // ============================================================================
 
 // Noise message 1 that cannot be read as one aborts the handshake rather than being retried or
-// ignored (connection.md "Failure Handling").
+// ignored (connection.md "Failure Handling"), and so does one whose payload is longer than the
+// MAX_HANDSHAKE_MESSAGE_BYTES the client decrypts.
 TEST(NoiseHandshakeDriver, MalformedMsg1Aborts) {
     struct Row {
         const char* name;
         bool well_formed;                  // build message 1 with a real initiator
         std::vector<uint8_t> noise_bytes;  // the frame's noise bytes when it is not well formed
         HandshakeFrameResult expected;
+        size_t payload_size{0};  // a well-formed payload padded to this length, 0 for unpadded
     };
     const Row rows[] = {
+        {"a payload longer than the client decrypts", true, {}, HandshakeFrameResult::ABORT,
+         MAX_HANDSHAKE_MESSAGE_BYTES + 1},
+        {"Control: a payload exactly as long as the client decrypts", true, {},
+         HandshakeFrameResult::COMPLETE, MAX_HANDSHAKE_MESSAGE_BYTES},
         {"empty noise bytes", false, {}, HandshakeFrameResult::ABORT},
         // Well-formed base64url, but fails Noise authentication as message 1.
         {"garbage of a plausible length", false, std::vector<uint8_t>(64, 0xAB),
@@ -1435,13 +1460,16 @@ TEST(NoiseHandshakeDriver, MalformedMsg1Aborts) {
 
         TestArena arena;
         NoiseHandshake nh(client_id, rs, NOISE_SUITE_CHACHAPOLY, arena);
-        const std::string client_init = nh.build_client_init();
+        std::optional<NoiseHandshakeResult> completed;
+        const std::string client_init(nh.build_client_init());
         const std::string server_init_text = make_server_init(server_id.peer_id());
-        auto send_fn = [](const std::string&) { return true; };
-        ASSERT_EQ(nh.on_text_frame(server_init_text, send_fn), HandshakeFrameResult::NEED_MORE);
+        auto send_fn = [](const JsonDocument&) { return true; };
+        ASSERT_EQ(nh.on_text_frame(server_init_text, send_fn, completed),
+                  HandshakeFrameResult::NEED_MORE);
 
         if (!row.well_formed) {
-            EXPECT_EQ(nh.on_text_frame(make_noise_handshake_envelope(row.noise_bytes), send_fn),
+            EXPECT_EQ(nh.on_text_frame(make_noise_handshake_envelope(row.noise_bytes), send_fn,
+                                       completed),
                       row.expected);
             continue;
         }
@@ -1456,9 +1484,14 @@ TEST(NoiseHandshakeDriver, MalformedMsg1Aborts) {
         ASSERT_NE(init_hs_raw, nullptr);
         HsGuard guard(init_hs_raw);
 
-        const std::string msg1_text = build_msg1_envelope(init_hs_raw, psk_id_for(psk));
+        std::string payload = R"({"psk_id":")" + psk_id_for(psk) + R"(","psk_category":"lt"})";
+        if (row.payload_size != 0) {
+            pad_with_unknown_field(payload, row.payload_size, 1);
+            ASSERT_FALSE(HasFatalFailure());
+        }
+        const std::string msg1_text = build_msg1_envelope_with_payload(init_hs_raw, payload);
         ASSERT_FALSE(msg1_text.empty());
-        EXPECT_EQ(nh.on_text_frame(msg1_text, send_fn), row.expected);
+        EXPECT_EQ(nh.on_text_frame(msg1_text, send_fn, completed), row.expected);
     }
 }
 
@@ -1481,38 +1514,36 @@ public:
         return SsErr::OK;
     }
 
-    /// Sends through NoiseTransport::send_json() with a write hook, which send_app_json() does
-    /// not expose.
+    /// Stages a JSON message and sends it with a write hook, as send_time_message() does;
+    /// send_json() takes none.
     SsErr send_json_with_hook(const std::string& json, const NoiseTransport::FrameWriteHook& hook) {
-        return this->noise_transport_.send_json(json.data(), json.size(), hook);
+        char* staged = this->noise_transport_.stage_json(json.size());
+        if (staged == nullptr) {
+            return SsErr::NO_MEM;
+        }
+        std::memcpy(staged, json.data(), json.size());
+        return this->noise_transport_.send_staged_json(json.size(), hook);
     }
 
     std::vector<NoiseTransport::FrameWriteHook> hooks_;
 };
 
-// The hook marks the moment the message goes to the socket, so only the last frame of a
-// fragmented message may carry it.
-TEST(NoiseTransport, SendJsonWriteHookRidesTheLastFrame) {
+// The hook marks the moment the message goes to the socket, so it rides the message's frame.
+TEST(NoiseTransport, SendStagedJsonHandsItsWriteHookToTheFrame) {
     auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
     ASSERT_TRUE(r.has_value());
     DeferredWriteConnection conn;
     conn.set_noise_session(std::move(r->responder_session));
-    const size_t maxp = static_cast<size_t>(MAX_TRANSPORT_PLAINTEXT);
     auto hook = []() {};
 
     ASSERT_EQ(conn.send_json_with_hook("{}", hook), SsErr::OK);
     ASSERT_EQ(conn.hooks_.size(), 1U);
     EXPECT_TRUE(conn.hooks_[0]);
-
-    conn.hooks_.clear();
-    ASSERT_EQ(conn.send_json_with_hook(std::string(maxp, 'A'), hook), SsErr::OK);
-    ASSERT_EQ(conn.hooks_.size(), 2U);
-    EXPECT_FALSE(conn.hooks_[0]);
-    EXPECT_TRUE(conn.hooks_[1]);
 }
 
 // On a transport that writes synchronously, the default send_transport_frame() runs the hook
-// before the write, never after it.
+// before the write, never after it. Reached: SendspinConnection::send_transport_frame(), which
+// is protected, called directly since its default is what is under test.
 TEST(NoiseTransport, SendTransportFrameRunsTheHookBeforeTheWrite) {
     class OrderRecordingConnection : public TestConnection {
     public:
@@ -1574,7 +1605,8 @@ TEST(NoiseTransport, OnlyTheTimeFrameInFlightIsClaimedAndOnlyOnce) {
 }
 
 // The claim reports when the write hook ran, and never a time before the one the frame carries,
-// even if a leftover hook that sampled the clock before the seed stored an earlier one.
+// even if a leftover hook that sampled the clock before the seed stored an earlier one. That
+// earlier time is stored straight into time_frame_sent_us_, since no send produces it on demand.
 TEST(NoiseTransport, TimeFrameClaimReportsTheSocketWriteTime) {
     auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
     ASSERT_TRUE(r.has_value());
@@ -1602,7 +1634,9 @@ TEST(NoiseTransport, TimeFrameClaimReportsTheSocketWriteTime) {
 }
 
 // Both halves of the frame in flight are low 32 bits of the microsecond clock, so a write that
-// lands just after they wrap is still a small delay on top of the full 64-bit echo.
+// lands just after they wrap is still a small delay on top of the full 64-bit echo. The frame is
+// seeded straight into time_frame_tag_ and time_frame_sent_us_, since no send lands a write just
+// past the wrap on demand.
 TEST(NoiseTransport, TimeFrameWriteDelaySurvivesTheLow32BitWrap) {
     DeferredWriteConnection conn;
     constexpr uint32_t TAG = 0xFFFFFF00U;
@@ -1621,7 +1655,6 @@ TEST(TimeBurst, CountsOnlyTheReplyToItsPendingMessage) {
     ASSERT_TRUE(r.has_value());
     DeferredWriteConnection conn;
     conn.set_noise_session(std::move(r->responder_session));
-    conn.init_time_filter();
     conn.set_client_hello_sent(true);
     conn.set_server_hello_received(true);
     auto reply = [](int64_t echo) {
@@ -1637,8 +1670,8 @@ TEST(TimeBurst, CountsOnlyTheReplyToItsPendingMessage) {
     };
 
     SendspinTimeBurst burst;
-    // Long enough that loop() never times a message out here.
-    burst.configure(/*burst_size=*/2, /*burst_interval_ms=*/0, /*response_timeout_ms=*/60000);
+    // Long enough that loop() never gives up on a message or opens the next burst here.
+    burst.configure(/*burst_size=*/2, /*burst_interval_ms=*/120000);
     burst.loop(&conn, platform_time_us() / 1000, true);
     const int64_t first = sent_echo(0);
 
@@ -1657,34 +1690,156 @@ TEST(TimeBurst, CountsOnlyTheReplyToItsPendingMessage) {
         << "the second real reply ends the burst";
 }
 
-// A message loop() times out is retired on the connection, so its late reply is not claimed, and
-// the burst does not count one claimed just before the timeout either.
-TEST(TimeBurst, TimedOutMessageIsRetired) {
+// A burst's last message loop() gives up on is retired on the connection, so its late reply is
+// not claimed, and the burst, already complete, does not count one claimed just before that
+// either. loop() gives up on it once the interval's share for it has passed, not before, however
+// much time the burst has left. The first message is answered, so no later send overwrites the
+// retired message's frame or echo.
+TEST(TimeBurst, AnUnansweredLastMessageIsRetired) {
+    constexpr int64_t NOW_MS = 1'000'000;
+    constexpr int64_t INTERVAL_MS = 1000;
+    constexpr uint8_t SIZE = 2;
     auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
     ASSERT_TRUE(r.has_value());
     DeferredWriteConnection conn;
     conn.set_noise_session(std::move(r->responder_session));
-    conn.init_time_filter();
     conn.set_client_hello_sent(true);
     conn.set_server_hello_received(true);
 
     SendspinTimeBurst burst;
-    burst.configure(/*burst_size=*/2, /*burst_interval_ms=*/0, /*response_timeout_ms=*/0);
-    burst.loop(&conn, platform_time_us() / 1000, true);
-    ASSERT_EQ(conn.sent_binary_.size(), 1U);
-    const int64_t echo = sent_client_transmitted(r->initiator.recv_cs, conn.sent_binary_.at(0));
-    // A zero timeout expires once the millisecond clock moves past the send.
-    const int64_t sent_ms = platform_time_us() / 1000;
-    while (platform_time_us() / 1000 <= sent_ms) {
-    }
-    burst.loop(&conn, platform_time_us() / 1000, true);
+    burst.configure(SIZE, INTERVAL_MS);
+    burst.loop(&conn, NOW_MS, true);
+    TimeResponse reply;
+    reply.max_error = 50;
+    reply.client_transmitted =
+        sent_client_transmitted(r->initiator.recv_cs, conn.sent_binary_.at(0));
+    ASSERT_FALSE(burst.on_time_response(&conn, reply));
+    burst.loop(&conn, NOW_MS, true);
+    ASSERT_EQ(conn.sent_binary_.size(), 2U);
+    const int64_t echo = sent_client_transmitted(r->initiator.recv_cs, conn.sent_binary_.at(1));
+    // The whole interval is still left, half of it for the last message; its share is less.
+    constexpr int64_t SHARE_MS = INTERVAL_MS / (SIZE + 1);
+    EXPECT_FALSE(burst.loop(&conn, NOW_MS + SHARE_MS - 1, true).burst_completed);
+    EXPECT_TRUE(burst.loop(&conn, NOW_MS + SHARE_MS, true).burst_completed);
+    ASSERT_EQ(conn.sent_binary_.size(), 2U) << "a message after the burst's last";
 
     EXPECT_FALSE(conn.claim_time_frame(echo).has_value());
     TimeResponse late;
     late.max_error = 50;
     late.client_transmitted = echo;
     EXPECT_FALSE(burst.on_time_response(&conn, late))
-        << "counted, the late reply would complete the burst its timeout already counted toward";
+        << "counted, the late reply would count past the burst its retirement completed";
+}
+
+// A burst the next one ends still feeds the filter the best measurement it got and reports its
+// completion, with the last message still awaiting its reply; with no reply at all (the Control
+// row) it reports its completion and leaves the filter unmeasured. Every answered message is
+// answered at once, so the burst is still running when loop() is called at the next one's due
+// time.
+TEST(TimeBurst, ABurstTheNextOneEndsFeedsTheFilterAndReportsCompletion) {
+    constexpr int64_t START_MS = 1'000'000;
+    constexpr int64_t INTERVAL_MS = SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS;
+    constexpr uint8_t SIZE = SendspinClientConfig::DEFAULT_BURST_SIZE;
+    for (const bool answered : {true, false}) {
+        SCOPED_TRACE(answered ? "all but the last message answered" : "Control: none answered");
+        auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
+        ASSERT_TRUE(r.has_value());
+        DeferredWriteConnection conn;
+        conn.set_noise_session(std::move(r->responder_session));
+        conn.set_client_hello_sent(true);
+        conn.set_server_hello_received(true);
+        SendspinTimeBurst burst;
+        burst.configure(SIZE, INTERVAL_MS);
+        const int answers = answered ? SIZE - 1 : 0;
+        ASSERT_TRUE(burst.loop(&conn, START_MS, true).sent);
+        for (int i = 0; i < answers; ++i) {
+            TimeResponse reply;
+            reply.max_error = 50;
+            reply.timestamp = START_MS * 1000;  // The filter takes only a time after its last (0).
+            reply.client_transmitted =
+                sent_client_transmitted(r->initiator.recv_cs, conn.sent_binary_.back());
+            ASSERT_FALSE(burst.on_time_response(&conn, reply));
+            ASSERT_TRUE(burst.loop(&conn, START_MS, true).sent);
+        }
+
+        const TimeBurstResult result = burst.loop(&conn, START_MS + INTERVAL_MS, true);
+        EXPECT_TRUE(result.burst_completed);
+        EXPECT_EQ(conn.is_time_synced(), answered);
+    }
+}
+
+// messaging.md "Clock Synchronization" bounds how far apart consecutive bursts start and how few
+// messages a burst holds, so a burst opens one interval after the last opened, whether that one's
+// replies arrived or not, and each message waits at most a share of the time left, so an
+// unanswered burst still sends every message before the next opens, even with each tick LATE_MS
+// behind its deadline; a burst still running then ends there and the next opens in the same
+// call. A fresh burst is due at once, even just after the clock's zero (an ESP
+// clock counts from boot). The burst is driven at each time ms_until_due() names plus the row's
+// lateness, on the clock loop() takes, and each reply answers at once. A burst opened at the check
+// sets the next one's due time, SendspinTimeBurst::next_burst_due_time_, to one interval later,
+// the observable no frame count gives (a burst's next message and the next burst's first both
+// write one).
+TEST(TimeBurst, EachBurstOpensOneIntervalAfterTheLastOpened) {
+    constexpr int64_t START_MS = 1'000'000;
+    constexpr int64_t INTERVAL_MS = SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS;
+    constexpr uint8_t SIZE = SendspinClientConfig::DEFAULT_BURST_SIZE;
+    constexpr int64_t LATE_MS = 400;
+    struct Row {
+        const char* name;
+        bool open;
+        bool answered;
+        int64_t late_ms;
+        int64_t check_ms;
+        size_t expected_frames;  ///< Written before the check.
+        bool expected_opens;     ///< loop() at the check opens a burst.
+    };
+    const Row rows[] = {
+        {"Control: an answered burst, one interval after it opened", true, true, 0,
+         START_MS + INTERVAL_MS, SIZE, true},
+        {"an answered burst, short of one interval after it opened", true, true, 0,
+         START_MS + INTERVAL_MS - 1, SIZE, false},
+        {"an unanswered burst sends every message, one interval after it opened", true, false, 0,
+         START_MS + INTERVAL_MS, SIZE, true},
+        {"an unanswered burst, short of one interval after it opened", true, false, 0,
+         START_MS + INTERVAL_MS - 1, SIZE, false},
+        {"a burst driven late still sends every message, and the next ends it", true, false,
+         LATE_MS, START_MS + INTERVAL_MS, SIZE, true},
+        {"a fresh burst, just after the clock's zero", false, false, 0, 5, 0, true},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        auto r = run_loopback_handshake(std::string(NOISE_SUITE_CHACHAPOLY));
+        ASSERT_TRUE(r.has_value());
+        DeferredWriteConnection conn;
+        conn.set_noise_session(std::move(r->responder_session));
+        conn.set_client_hello_sent(true);
+        conn.set_server_hello_received(true);
+        SendspinTimeBurst burst;
+        burst.configure(SIZE, INTERVAL_MS);
+        if (row.open) {
+            int64_t now_ms = START_MS;
+            bool sent = burst.loop(&conn, now_ms, true).sent;
+            ASSERT_TRUE(sent) << "the burst did not open";
+            while (true) {
+                if (row.answered && sent) {
+                    TimeResponse reply;
+                    reply.max_error = 50;
+                    reply.client_transmitted =
+                        sent_client_transmitted(r->initiator.recv_cs, conn.sent_binary_.back());
+                    (void) burst.on_time_response(&conn, reply);
+                }
+                const int64_t step_ms = burst.ms_until_due(now_ms) + row.late_ms;
+                if (now_ms + step_ms >= row.check_ms) {
+                    break;
+                }
+                now_ms += step_ms;
+                sent = burst.loop(&conn, now_ms, true).sent;
+            }
+        }
+        EXPECT_EQ(conn.sent_binary_.size(), row.expected_frames);
+        (void) burst.loop(&conn, row.check_ms, true);
+        EXPECT_EQ(burst.next_burst_due_time_ == row.check_ms + INTERVAL_MS, row.expected_opens);
+    }
 }
 
 // client/time is sent only over the Noise transport, which every operational connection has.
@@ -1704,13 +1859,15 @@ TEST(NoiseTransport, TimeMessageNeedsTheNoiseTransport) {
 // refusal before the encrypt leaves the connection up, and its next frame decrypts on the peer.
 // A detached connection or a closed transport is not closed again, and its next send is still
 // refused. A lent message's item goes back to the ring on every row that sends one. The encrypt
-// fails by exhausting the send nonce, the one failure a live session can meet.
+// fails by exhausting the send nonce, the one failure a live session can meet. The transport's
+// frame_sink_ is removed for one send, a refusal before the encrypt that send_json() cannot
+// otherwise meet.
 TEST(NoiseTransport, OnlyASendFailureAfterTheEncryptClosesTheConnection) {
     enum class Send : uint8_t {
         SINGLE,
-        FRAGMENTED,
+        OVERSIZED_JSON,
+        OVERFLOWED_JSON,
         NO_FRAME_SINK,
-        FRAGMENT_TYPED_BINARY,
         ENCRYPT_FAILS,
         LENT,
         FRAGMENT_TYPED_LENT,
@@ -1730,12 +1887,12 @@ TEST(NoiseTransport, OnlyASendFailureAfterTheEncryptClosesTheConnection) {
         {"Control: the write succeeds", Send::SINGLE, -1, false, false, SsErr::OK, false, false,
          0},
         {"the write fails", Send::SINGLE, 0, false, false, SsErr::FAIL, true, true, 1},
-        {"a later fragment's write fails", Send::FRAGMENTED, 1, false, false, SsErr::FAIL, true,
-         true, 1},
         {"refused before the encrypt: no frame sink", Send::NO_FRAME_SINK, -1, false, false,
          SsErr::INVALID_STATE, false, false, 0},
-        {"refused before the encrypt: a fragment-typed binary message",
-         Send::FRAGMENT_TYPED_BINARY, -1, false, false, SsErr::FAIL, false, false, 0},
+        {"refused before the encrypt: a JSON message longer than one frame", Send::OVERSIZED_JSON,
+         -1, false, false, SsErr::NO_MEM, false, false, 0},
+        {"refused before the encrypt: a JSON document that overflowed its allocator",
+         Send::OVERFLOWED_JSON, -1, false, false, SsErr::NO_MEM, false, false, 0},
         {"the write fails on a detached connection", Send::SINGLE, 0, true, false, SsErr::FAIL,
          true, true, 0},
         {"the write is refused by a closed transport", Send::SINGLE, -1, false, true,
@@ -1765,29 +1922,42 @@ TEST(NoiseTransport, OnlyASendFailureAfterTheEncryptClosesTheConnection) {
             conn.lose_transport();
         }
 
+        // A refusal before the encrypt, or a failed encrypt, leaves the plaintext staged: it must be
+        // wiped, as a client/pair-finalize there carries the long-term PSK.
+        const std::string state_json = R"({"type":"client/state"})";
+        auto staged_is_wiped = [&conn, &state_json]() {
+            const uint8_t* staged = conn.noise_transport_.send_buf_.data();
+            return std::all_of(staged, staged + 1 + state_json.size(),
+                               [](uint8_t b) { return b == 0; });
+        };
         SsErr err = SsErr::OK;
         switch (row.send) {
             case Send::SINGLE:
-                err = conn.send_app_json(R"({"type":"client/state"})");
+                err = conn.send_json(json_doc(R"({"type":"client/state"})"));
                 break;
-            case Send::FRAGMENTED:
-                err = conn.send_app_json(std::string(MAX_TRANSPORT_PLAINTEXT * 2, 'A'));
+            case Send::OVERSIZED_JSON:
+                err = conn.send_json(json_doc_of_length(MAX_TRANSPORT_PLAINTEXT));
                 break;
+            case Send::OVERFLOWED_JSON: {
+                RefusingAllocator refusing;
+                JsonDocument doc(&refusing);
+                doc["type"] = "client/state";
+                ASSERT_TRUE(doc.overflowed());
+                err = conn.send_json(doc);
+                break;
+            }
             case Send::NO_FRAME_SINK: {
                 NoiseTransport::FrameSink sink = std::move(conn.noise_transport_.frame_sink_);
                 conn.noise_transport_.frame_sink_ = nullptr;
-                err = conn.send_app_json(R"({"type":"client/state"})");
+                err = conn.send_json(json_doc(state_json));
                 conn.noise_transport_.frame_sink_ = std::move(sink);
-                break;
-            }
-            case Send::FRAGMENT_TYPED_BINARY: {
-                const std::vector<uint8_t> fragment_typed = {MSG_TYPE_FRAGMENT, 0xAA};
-                err = conn.test_send_binary(fragment_typed.data(), fragment_typed.size());
+                EXPECT_TRUE(staged_is_wiped()) << "the refused message was left staged";
                 break;
             }
             case Send::ENCRYPT_FAILS:
                 ASSERT_EQ(noise_cipherstate_set_nonce(send_cs, UINT64_MAX), NOISE_ERROR_NONE);
-                err = conn.send_app_json(R"({"type":"client/state"})");
+                err = conn.send_json(json_doc(state_json));
+                EXPECT_TRUE(staged_is_wiped()) << "the unencrypted message was left staged";
                 break;
             case Send::LENT:
             case Send::FRAGMENT_TYPED_LENT: {
@@ -1812,7 +1982,7 @@ TEST(NoiseTransport, OnlyASendFailureAfterTheEncryptClosesTheConnection) {
         // The next send: refused once desynced, otherwise authenticated by the peer.
         const size_t frames_before = conn.sent_binary_.size();
         conn.writes_before_refusal = -1;
-        const SsErr next = conn.send_app_json(R"({"type":"client/goodbye"})");
+        const SsErr next = conn.send_json(json_doc(R"({"type":"client/goodbye"})"));
         if (row.desynced) {
             EXPECT_EQ(next, SsErr::INVALID_STATE);
             EXPECT_EQ(conn.sent_binary_.size(), frames_before)
@@ -1954,7 +2124,13 @@ TEST(NoiseTransport, ALentBinarySendReturnsItsItemOnEveryPath) {
 // bursts (after step 6, so step 10 drops it) and a release's goodbye. The test thread plays the
 // protocol task and the main loop; the stopped task's final tick took the client/state start()
 // published, before the stand-in was installed. In the Control row every send goes out and the
-// peer authenticates every frame in order.
+// peer authenticates every frame in order. Reached, since no public call installs a stand-in
+// admitted connection over a live Noise session: SendspinClient's connection_manager_,
+// protocol_task_ (stopped), json_arena_ (for the stand-in's goodbye) and protocol_tick();
+// ConnectionManager::install_admitted() and liveness_timeout_us_ (off, so the stand-in's silence
+// does not close it); SendspinTimeBurst::next_burst_due_time_ (a burst due only in the row
+// that sends client/time); and the controller's impl_, whose supported_commands it seeds,
+// stamped with its cleanup_generation, so a send_command() is queued.
 TEST(NoiseTransport, ASendFailureAfterTheEncryptDropsTheConnectionInItsTick) {
     enum class Site : uint8_t { NONE, TIME, CLIENT_STATE, CONTROLLER, GOODBYE };
     struct Row {
@@ -1991,20 +2167,19 @@ TEST(NoiseTransport, ASendFailureAfterTheEncryptDropsTheConnectionInItsTick) {
         auto conn = std::make_shared<FailingWriteConnection>();
         conn->set_json_arena(*client.json_arena_);
         conn->set_noise_session(std::move(r->responder_session));
-        conn->init_time_filter();
         conn->set_client_hello_sent(true);
         conn->set_server_hello_received(true);
-        conn->apply_server_activate({SendspinActivity::PLAYBACK},
-                                    std::vector<std::string>{"controller@v1"}, std::nullopt,
-                                    std::nullopt);
+        conn->apply_server_activate({SendspinActivity::PLAYBACK}, ActiveRoles{"controller@v1"},
+                                    std::nullopt, std::nullopt);
         // Not due until the row opens it, so only the row's own site sends.
-        conn->time_burst().last_burst_complete_time_ = platform_time_us() / 1000;
+        conn->time_burst().next_burst_due_time_ =
+            platform_time_us() / 1000 + SendspinClientConfig::DEFAULT_BURST_INTERVAL_MS;
         manager.install_admitted(conn, role_mask_bit(SendspinRole::CONTROLLER));
 
         const bool time = row.site == Site::TIME || row.site == Site::NONE;
         if (time) {
             // The burst asks for the high-performance hold, which the main loop grants.
-            conn->time_burst().last_burst_complete_time_ = 0;
+            conn->time_burst().next_burst_due_time_ = 0;
             (void) client.protocol_tick();
             client.loop();
         }
@@ -2056,13 +2231,13 @@ TEST(NoiseTransport, ASendFailureAfterTheEncryptDropsTheConnectionInItsTick) {
     }
 }
 
-// A client/time not sent counts as timed out: a burst whose every send is refused (no Noise
+// A client/time not sent counts as unanswered: a burst whose every send is refused (no Noise
 // session here) ends after its last message, waits out the interval and leaves the connection
-// up. The Control row sends, so its message waits for its reply.
-TEST(TimeBurst, AnUnsentTimeMessageCountsAsTimedOut) {
+// up. The Control row sends, so its message waits its share of the interval for its reply.
+TEST(TimeBurst, AnUnsentTimeMessageCountsAsUnanswered) {
     constexpr int64_t NOW_MS = 1'000'000;
     constexpr int64_t INTERVAL_MS = 500;
-    constexpr int64_t TIMEOUT_MS = 100;
+    constexpr uint8_t SIZE = 2;
     for (const bool session : {true, false}) {
         SCOPED_TRACE(session ? "Control: the message is sent" : "the message is not sent");
         DeferredWriteConnection conn;
@@ -2072,12 +2247,11 @@ TEST(TimeBurst, AnUnsentTimeMessageCountsAsTimedOut) {
             ASSERT_TRUE(r.has_value());
             conn.set_noise_session(std::move(r->responder_session));
         }
-        conn.init_time_filter();
         conn.set_client_hello_sent(true);
         conn.set_server_hello_received(true);
 
         SendspinTimeBurst burst;
-        burst.configure(/*burst_size=*/2, INTERVAL_MS, TIMEOUT_MS);
+        burst.configure(SIZE, INTERVAL_MS);
         const TimeBurstResult first = burst.loop(&conn, NOW_MS, true);
         const TimeBurstResult second = burst.loop(&conn, NOW_MS, true);
         EXPECT_EQ(first.sent, session);
@@ -2087,7 +2261,7 @@ TEST(TimeBurst, AnUnsentTimeMessageCountsAsTimedOut) {
         EXPECT_FALSE(conn.inbound_gate().is_detached())
             << "an unsent message closed the connection";
         EXPECT_EQ(burst.ms_until_due(NOW_MS),
-                  static_cast<uint32_t>(session ? TIMEOUT_MS + 1 : INTERVAL_MS));
+                  static_cast<uint32_t>(session ? INTERVAL_MS / (SIZE + 1) : INTERVAL_MS));
     }
 }
 
@@ -2192,7 +2366,7 @@ TEST(InboundReceive, TheFallbackBufferHandsOverOneMessageAtATime) {
 // leave the Noise receive nonce behind. Messages of the longest size the ring takes arrive with
 // nothing taken until one finds no room; the Control row takes and returns each item, as the
 // protocol task does, so the ring never fills. The closing row waits out the bound once (about
-// 100 ms): the bound running out is the behavior under test.
+// 200 ms): the bound running out is the behavior under test.
 TEST(InboundReceive, AnAdmittedMessageWithNoRingSpaceClosesTheConnection) {
     struct Row {
         const char* name;
@@ -2235,6 +2409,7 @@ TEST(InboundReceive, AnAdmittedMessageWithNoRingSpaceClosesTheConnection) {
 // A message larger than the cap in force closes the connection: before admission that is
 // InboundGate::PRE_ADMISSION_MESSAGE_BYTES, after it one Noise frame (INBOUND_MAX_MESSAGE_BYTES).
 // No conforming peer sends either, and the transport learns the length before receiving a byte.
+// An empty message, which no phase of the connection accepts, closes it in either state too.
 // The pre-admission cap is judged once the message still pending is consumed, since that message
 // may be the server/activate that admits the connection: the behind-admission row leaves a
 // message pending and has a second thread admit the connection and consume it, as the protocol
@@ -2257,7 +2432,8 @@ TEST(InboundReceive, AMessageOverTheCapInForceClosesTheConnection) {
         {"one byte over behind the pending message that admits it", false, true,
          InboundGate::PRE_ADMISSION_MESSAGE_BYTES + 1, TestConnection::InboundRoute::RECEIVE},
         {"Control: pre-admission, one byte", false, false, 1, TestConnection::InboundRoute::RECEIVE},
-        {"pre-admission, zero length", false, false, 0, TestConnection::InboundRoute::DROP},
+        {"pre-admission, zero length", false, false, 0, TestConnection::InboundRoute::CLOSE},
+        {"admitted, zero length", true, false, 0, TestConnection::InboundRoute::CLOSE},
         {"Control: admitted, one Noise frame", true, false, INBOUND_MAX_MESSAGE_BYTES,
          TestConnection::InboundRoute::RECEIVE},
         {"admitted, one byte over a Noise frame", true, false, INBOUND_MAX_MESSAGE_BYTES + 1,
@@ -2347,6 +2523,42 @@ TEST(InboundReceive, AMultiFrameMessageIsCappedOnItsRunningTotal) {
             len = pending.len;
         }
         EXPECT_EQ(len, row.cap);
+    }
+}
+
+// A message split across WebSocket frames whose frames are all empty closes the connection, as an
+// empty single-frame message does, in either admission state. Control: a one-byte total.
+TEST(InboundReceive, AnEmptyMultiFrameMessageClosesTheConnection) {
+    struct Row {
+        const char* name;
+        bool admitted;
+        size_t second_len;
+    };
+    const Row rows[] = {
+        {"pre-admission, empty", false, 0},
+        {"Control: pre-admission, one byte", false, 1},
+        {"admitted, empty", true, 0},
+        {"Control: admitted, one byte", true, 1},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InboundHarness h;
+        h.conn.set_admitted(row.admitted);
+
+        ASSERT_EQ(h.conn.begin_inbound_fragment(0, /*first=*/true, /*is_text=*/false).route,
+                  TestConnection::InboundRoute::RECEIVE);
+        h.conn.end_inbound_fragment(0, /*last=*/false, platform_time_us());
+        const TestConnection::InboundTarget last =
+            h.conn.begin_inbound_fragment(row.second_len, /*first=*/false, /*is_text=*/false);
+        ASSERT_EQ(last.route, TestConnection::InboundRoute::RECEIVE);
+        if (row.second_len > 0) {
+            std::memset(last.data, 0x22, row.second_len);
+        }
+        h.conn.end_inbound_fragment(row.second_len, /*last=*/true, platform_time_us());
+
+        const bool closes = row.second_len == 0;
+        EXPECT_EQ(h.conn.close_transport_now_calls_, closes ? 1 : 0);
+        EXPECT_EQ(h.conn.inbound_gate().is_detached(), closes);
     }
 }
 

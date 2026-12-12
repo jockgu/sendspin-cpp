@@ -20,8 +20,8 @@
 // standalone; the KeypairPersistsViaClientStartServer test below exercises
 // the full SendspinClient::start() -> client_id() path.
 //
-// The persistence provider is a blob store (SendspinPersistenceProvider::load_blob /
-// save_blob); RecordStore and FilePersistenceProvider are pure byte stores for the
+// The persistence provider is a blob store (SendspinPersistenceProvider::read_blob /
+// write_blob); RecordStore and FilePersistenceProvider are pure byte stores for the
 // record slot / "pairing_psk" keys, so tests that need to inspect or shape what
 // is actually stored go through the codec in sendspin/persistence_codec.h and the slot helpers
 // in record_test_helpers.h, exactly like production code does. Most fakes here share
@@ -31,6 +31,7 @@
 
 #include "crypto/constants.h"
 #include "crypto/keys.h"
+#include "crypto/pairing_token.h"
 #include "fake_persistence.h"
 #include "log_capture.h"
 #include "file_persistence_provider.h"
@@ -44,6 +45,7 @@
 #include "sendspin/persistence_codec.h"
 #include "sendspin/player_role.h"
 
+#include <ArduinoJson.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -59,6 +61,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -68,6 +71,10 @@
 #include <sys/stat.h>
 
 using namespace sendspin;  // NOLINT(google-build-using-namespace): test-local convenience
+
+// Private access. Tests that check what the store holds read RecordStore's records_ or call its
+// locked-context lookups record_by_psk_id() and record_by_server_id(), since the store exposes
+// no copying accessor for its records (nothing in the library needs one).
 
 // ============================================================================
 // Test helpers
@@ -90,9 +97,19 @@ static void play_record(RecordStore& store, const std::string& psk_id) {
     }
 }
 
+/// The order blob of a store whose `count` slots were filled in slot order and never reordered:
+/// slots 0 to count - 1, least recently used first.
+static std::vector<uint8_t> stored_order_through(size_t count) {
+    std::vector<uint8_t> order(count);
+    for (size_t slot = 0; slot < count; ++slot) {
+        order[slot] = static_cast<uint8_t>(slot);
+    }
+    return order;
+}
+
 /// The production revocation sequence: ConnectionManager::handle_server_unpair() erases under
 /// its own lock and the flush empties the slot.
-static bool remove_record(RecordStore& store, const std::string& psk_id) {
+static bool remove_record(RecordStore& store, std::string_view psk_id) {
     if (!store.note_record_removed(psk_id)) {
         return false;
     }
@@ -104,7 +121,7 @@ static bool remove_record(RecordStore& store, const std::string& psk_id) {
 /// writes always succeed; they are not under test here.
 class RejectingPersistenceProvider : public SendspinPersistenceProvider {
 public:
-    bool save_blob(const std::string& key, const uint8_t* /*data*/, size_t /*len*/) override {
+    bool write_blob(std::string_view key, std::span<const uint8_t> /*data*/) override {
         if (!is_record_key(key)) {
             return true;
         }
@@ -144,7 +161,7 @@ TEST(RecordStore, FirstBootProvisioningCreatesPairingPsk) {
 /// first-boot provisioning surfaces a rejected write instead of silently discarding it.
 class AlwaysRejectingProvider : public SendspinPersistenceProvider {
 public:
-    bool save_blob(const std::string& key, const uint8_t* /*data*/, size_t /*len*/) override {
+    bool write_blob(std::string_view key, std::span<const uint8_t> /*data*/) override {
         if (is_record_key(key)) {
             record_save_attempts++;
         } else if (key == persistence_keys::PAIRING_PSK) {
@@ -175,6 +192,44 @@ TEST(RecordStore, FirstBootProvisioningSurvivesPersistenceFailureForThisBoot) {
     EXPECT_EQ(resolved->category, PskCategory::PAIRING);
 }
 
+// A provider still on the deprecated load_blob()/save_blob() gets its blobs saved and loaded
+// through the read_blob()/write_blob() defaults: the Pairing PSK the first store provisions is the
+// one a second store over the same provider loads.
+TEST(RecordStore, DeprecatedProviderFormsStillPersist) {
+    struct DeprecatedFormProvider : SendspinPersistenceProvider {
+        std::optional<std::vector<uint8_t>> load_blob(const std::string& key) override {
+            auto it = this->blobs.find(key);
+            return it == this->blobs.end() ? std::nullopt : std::optional(it->second);
+        }
+        bool save_blob(const std::string& key, const uint8_t* data, size_t len) override {
+            this->blobs[key] = std::vector<uint8_t>(data, data + len);
+            return true;
+        }
+        std::map<std::string, std::vector<uint8_t>> blobs;
+    } provider;
+
+    RecordStore first(&provider);
+    ASSERT_TRUE(first.pairing_psk().has_value());
+    ASSERT_EQ(provider.blobs.count(persistence_keys::PAIRING_PSK), 1u);
+
+    RecordStore second(&provider);
+    ASSERT_TRUE(second.pairing_psk().has_value());
+    EXPECT_EQ(second.pairing_psk()->psk, first.pairing_psk()->psk);
+}
+
+// Devices already hold records under these keys, so their format must not change: one digit, two
+// (the default max_pairing_records reaches slot 11), and the highest slot.
+TEST(PersistenceKeys, RecordSlotKeysKeepTheirStoredFormat) {
+    const std::pair<size_t, std::string_view> rows[] = {
+        {0, "rec_0"},  // Control
+        {10, "rec_10"},
+        {254, "rec_254"},
+    };
+    for (const auto& [slot, expected] : rows) {
+        EXPECT_EQ(persistence_keys::RecordSlotKey(slot).view(), expected);
+    }
+}
+
 // ============================================================================
 // Booting from a blob store seeded purely via the public codec
 // ============================================================================
@@ -193,7 +248,7 @@ TEST(RecordStore, BootsFromBlobStoreSeededViaCodec) {
 
     RecordStore store(&provider);
 
-    EXPECT_EQ(provider.save_attempts(persistence_keys::record_slot_key(0)), 0)
+    EXPECT_EQ(provider.save_attempts(slot_key(0)), 0)
         << "a fully-seeded store must not trigger first-boot re-provisioning";
     EXPECT_EQ(provider.save_attempts(persistence_keys::PAIRING_PSK), 0)
         << "a fully-seeded store must not trigger first-boot re-provisioning";
@@ -216,8 +271,7 @@ TEST(RecordStore, ACorruptSlotLosesOnlyThatRecord) {
     SendspinPairingRecord corrupted = make_client_record("server-corrupt");
     SendspinPairingRecord survivor = make_client_record("server-survivor");
     seed_records(provider, {corrupted, survivor});
-    provider.seed_blob(persistence_keys::record_slot_key(0),
-                       blob_bytes("corrupt bytes"));
+    provider.seed_blob(slot_key(0), blob_bytes("corrupt bytes"));
 
     RecordStore store(&provider);
 
@@ -240,13 +294,13 @@ TEST(RecordStore, StoreRecordSupersedesPriorRecordForSameServerId) {
     RecordStore store(nullptr);
     const std::string server_id = test_peer_id("server-repair");
 
-    auto outcome1 = store.resolve_pairing_outcome(server_id);
+    auto outcome1 = store.resolve_pairing_outcome(server_id).value();
     ASSERT_TRUE(store.store_record_superseding(outcome1.record, {}));
-    const std::string first_psk_id = outcome1.record.psk_id;
+    const std::string first_psk_id(outcome1.record.psk_id.view());
 
-    auto outcome2 = store.resolve_pairing_outcome(server_id);
+    auto outcome2 = store.resolve_pairing_outcome(server_id).value();
     ASSERT_TRUE(store.store_record_superseding(outcome2.record, {}));
-    const std::string second_psk_id = outcome2.record.psk_id;
+    const std::string second_psk_id(outcome2.record.psk_id.view());
 
     ASSERT_NE(first_psk_id, second_psk_id);
 
@@ -285,14 +339,14 @@ TEST(RecordStore, StoreRecordSupersedingIsRamOnlyUntilPersistRecords) {
     RecordStore store(&provider);
 
     SendspinPairingRecord original = make_client_record("server-X");
-    ASSERT_TRUE(store.store_record_superseding(original, {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(original), {}));
     ASSERT_TRUE(store.persist_records());
 
     reject_record_saves(provider);
     const size_t attempts_before = record_writes(provider);
 
     SendspinPairingRecord replacement = make_client_record("server-X");
-    EXPECT_TRUE(store.store_record_superseding(replacement, {}))
+    EXPECT_TRUE(store.store_record_superseding(PairingRecord(replacement), {}))
         << "the RAM-only supersede must not fail on a provider that would reject the write";
     EXPECT_EQ(record_writes(provider), attempts_before)
         << "store_record_superseding must not call the provider";
@@ -329,17 +383,16 @@ TEST(RecordStore, StoreRecordReplacesTheRecordHoldingTheSamePskId) {
 
     SendspinPairingRecord first = make_client_record("server-A");
     const std::string psk_id = first.psk_id;
-    ASSERT_TRUE(store.store_record_superseding(first, {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(first), {}));
 
     SendspinPairingRecord second = first;
     second.server_id = test_peer_id("server-B");
-    ASSERT_TRUE(store.store_record_superseding(second, {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(second), {}));
     ASSERT_TRUE(store.persist_records());
 
     auto resolved = store.resolve_by_psk_id(psk_id, PskCategory::LONG_TERM);
     ASSERT_TRUE(resolved.has_value());
-    ASSERT_TRUE(resolved->counterparty_id.has_value());
-    EXPECT_EQ(resolved->counterparty_id.value(), test_peer_id("server-B"))
+    EXPECT_EQ(resolved->counterparty_id, test_peer_id("server-B"))
         << "the psk_id must authenticate the server that paired with it last, not the one it "
            "replaced";
 
@@ -356,12 +409,13 @@ TEST(RecordStore, StoreRecordReplacesTheRecordHoldingTheSamePskId) {
 TEST(RecordStore, CapacityEvictsRatherThanRefusingANewPairing) {
     RecordStore store(nullptr);
     for (size_t i = 0; i < RecordStore::DEFAULT_MAX_RECORDS; ++i) {
-        auto outcome = store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i)));
+        auto outcome =
+            store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i))).value();
         ASSERT_TRUE(store.store_record_superseding(outcome.record, {}));
     }
     ASSERT_EQ(store.records_.size(), RecordStore::DEFAULT_MAX_RECORDS);
 
-    auto overflow = store.resolve_pairing_outcome(test_peer_id("server-overflow"));
+    auto overflow = store.resolve_pairing_outcome(test_peer_id("server-overflow")).value();
     EXPECT_TRUE(store.store_record_superseding(overflow.record, {}))
         << "a pairing never fails for lack of record storage";
     EXPECT_NE(store.record_by_server_id(test_peer_id("server-overflow")), nullptr);
@@ -384,15 +438,15 @@ TEST(RecordStore, RecencyReorderWritesOnlyTheOrderKey) {
     SendspinPairingRecord record_b = make_client_record("server-B");
     const std::string psk_a = record_a.psk_id;
     const std::string psk_b = record_b.psk_id;
-    ASSERT_TRUE(store.store_record_superseding(std::move(record_a), {}));
-    ASSERT_TRUE(store.store_record_superseding(std::move(record_b), {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(record_a), {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(record_b), {}));
 
     // Fill the store, so A and B sit at the front, oldest first.
     std::vector<std::string> filler_psk_ids;
     for (size_t i = 2; i < RecordStore::MIN_MAX_RECORDS; ++i) {
         auto record = make_client_record("filler-" + std::to_string(i));
         filler_psk_ids.push_back(record.psk_id);
-        ASSERT_TRUE(store.store_record_superseding(std::move(record), {}));
+        ASSERT_TRUE(store.store_record_superseding(PairingRecord(record), {}));
     }
     ASSERT_TRUE(store.persist_records());
     const int slot_writes_after_pairing = provider.slot_writes;
@@ -414,7 +468,7 @@ TEST(RecordStore, RecencyReorderWritesOnlyTheOrderKey) {
     // Control: the reorder still happened. A and B were the two oldest records when the
     // alternation began, so without the rotate A would be the victim here; with it, the oldest
     // filler is.
-    auto outcome = store.resolve_pairing_outcome(test_peer_id("server-new"));
+    auto outcome = store.resolve_pairing_outcome(test_peer_id("server-new")).value();
     ASSERT_TRUE(store.store_record_superseding(outcome.record, {}));
     EXPECT_FALSE(store.resolve_by_psk_id(filler_psk_ids.front(), PskCategory::LONG_TERM).has_value())
         << "the RAM-only order must still drive eviction";
@@ -456,7 +510,7 @@ TEST(RecordStore, BootRestoresTheRecencyOrderFromTheOrderKey) {
         provider.seed_blob(persistence_keys::RECORD_ORDER, row.order);
 
         RecordStore store(&provider, {.max_pairing_records = RecordStore::MIN_MAX_RECORDS});
-        auto overflow = store.resolve_pairing_outcome(test_peer_id("server-new"));
+        auto overflow = store.resolve_pairing_outcome(test_peer_id("server-new")).value();
         ASSERT_TRUE(store.store_record_superseding(overflow.record, {}));
 
         for (size_t i = 0; i < seeded.size(); ++i) {
@@ -479,7 +533,7 @@ TEST(RecordStore, EvictionAfterARebootFollowsThePersistedUseOrder) {
         for (size_t i = 0; i < RecordStore::MIN_MAX_RECORDS; ++i) {
             auto record = make_client_record("server-" + std::to_string(i));
             psk_ids.push_back(record.psk_id);
-            ASSERT_TRUE(store.store_record_superseding(std::move(record), {}));
+            ASSERT_TRUE(store.store_record_superseding(PairingRecord(record), {}));
         }
         ASSERT_TRUE(store.persist_records());
         // Playback in reverse storage order: the record stored last is now the least recently
@@ -490,7 +544,7 @@ TEST(RecordStore, EvictionAfterARebootFollowsThePersistedUseOrder) {
     }
 
     RecordStore rebooted(&provider, {.max_pairing_records = RecordStore::MIN_MAX_RECORDS});
-    auto overflow = rebooted.resolve_pairing_outcome(test_peer_id("server-new"));
+    auto overflow = rebooted.resolve_pairing_outcome(test_peer_id("server-new")).value();
     ASSERT_TRUE(rebooted.store_record_superseding(overflow.record, {}));
 
     EXPECT_FALSE(rebooted.resolve_by_psk_id(psk_ids.back(), PskCategory::LONG_TERM).has_value())
@@ -511,9 +565,9 @@ TEST(RecordStore, RemovingARecordWritesOnlyItsSlotAndTheOrder) {
 
     ASSERT_TRUE(remove_record(store, revoked.psk_id));
 
-    EXPECT_EQ(provider.save_attempts(persistence_keys::record_slot_key(1)), 1)
+    EXPECT_EQ(provider.save_attempts(slot_key(1)), 1)
         << "the revoked record's slot must be written once";
-    EXPECT_EQ(provider.save_attempts(persistence_keys::record_slot_key(0)), 0)
+    EXPECT_EQ(provider.save_attempts(slot_key(0)), 0)
         << "a record no op touched must not be rewritten";
     EXPECT_EQ(provider.save_attempts(persistence_keys::RECORD_ORDER), 1)
         << "the order must be rewritten, since the store no longer holds that record";
@@ -534,8 +588,8 @@ TEST(RecordStore, CommitFollowsPairingMaterialButNotTheRecencyOrder) {
     SendspinPairingRecord older = make_client_record("server-older");
     SendspinPairingRecord newer = make_client_record("server-newer");
     const std::string older_psk_id = older.psk_id;
-    ASSERT_TRUE(store.store_record_superseding(std::move(older), {}));
-    ASSERT_TRUE(store.store_record_superseding(std::move(newer), {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(older), {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(newer), {}));
     ASSERT_TRUE(store.persist_records());
     EXPECT_EQ(provider.commits(), 2) << "one batch of record slots must commit once";
     EXPECT_TRUE(provider.uncommitted_keys().empty())
@@ -548,7 +602,8 @@ TEST(RecordStore, CommitFollowsPairingMaterialButNotTheRecencyOrder) {
               std::vector<std::string>{persistence_keys::RECORD_ORDER});
 
     provider.fail_commits = true;
-    ASSERT_TRUE(store.store_record_superseding(make_client_record("server-uncommitted"), {}));
+    const PairingRecord uncommitted(make_client_record("server-uncommitted"));
+    ASSERT_TRUE(store.store_record_superseding(uncommitted, {}));
     EXPECT_FALSE(store.persist_records()) << "a failed commit must be reported like a failed write";
 }
 
@@ -560,11 +615,11 @@ TEST(RecordStore, EveryRecordWriteHasItsKeysFixedSize) {
     RecordStore store(&provider);
     const size_t order_size = RecordStore::DEFAULT_MAX_RECORDS;
 
-    auto outcome = store.resolve_pairing_outcome(test_peer_id("server-sized"));
+    auto outcome = store.resolve_pairing_outcome(test_peer_id("server-sized")).value();
     ASSERT_TRUE(store.store_record_superseding(outcome.record, {}));
     ASSERT_TRUE(store.persist_records());
 
-    auto slot = provider.blob(persistence_keys::record_slot_key(0));
+    auto slot = provider.blob(slot_key(0));
     ASSERT_TRUE(slot.has_value());
     EXPECT_EQ(slot->size(), persistence_keys::RECORD_SLOT_SIZE) << "an occupied slot";
     std::vector<uint8_t> expected_order(order_size, 0xFF);
@@ -572,12 +627,49 @@ TEST(RecordStore, EveryRecordWriteHasItsKeysFixedSize) {
     EXPECT_EQ(provider.blob(persistence_keys::RECORD_ORDER), expected_order)
         << "one byte per slot the store may use, unused positions 0xFF";
 
-    ASSERT_TRUE(remove_record(store, outcome.record.psk_id));
-    EXPECT_EQ(provider.blob(persistence_keys::record_slot_key(0)),
+    ASSERT_TRUE(remove_record(store, outcome.record.psk_id.view()));
+    EXPECT_EQ(provider.blob(slot_key(0)),
               std::vector<uint8_t>(persistence_keys::RECORD_SLOT_SIZE, 0))
         << "a freed slot is written as zeros of the same size";
     EXPECT_EQ(provider.blob(persistence_keys::RECORD_ORDER),
               std::vector<uint8_t>(order_size, 0xFF));
+}
+
+// records_ is reserved for the cap at construction, and nothing after it may move the records to
+// a new block: every change runs on the protocol task after start(), where operator new aborts on
+// ESPHome when internal RAM runs out (docs/internals.md "Memory"). The store loads fewer records
+// than its cap, in an order other than their slots', then fills up, re-pairs a server at capacity
+// (its retire must come before the insert, or the store briefly holds one more than its cap) and
+// pairs a new server at capacity. The address of records_'s block is the only sign of whether a
+// change after construction reallocated it.
+TEST(RecordStore, ChangesAfterConstructionKeepTheReservedRecords) {
+    InMemoryPersistenceProvider provider;
+    const std::vector<SendspinPairingRecord> seeded = {make_client_record("server-0"),
+                                                       make_client_record("server-1"),
+                                                       make_client_record("server-2")};
+    seed_records(provider, seeded);
+    provider.seed_blob(persistence_keys::RECORD_ORDER, {2, 0, 1, 0xFF, 0xFF});
+    RecordStore store(&provider, {.max_pairing_records = RecordStore::MIN_MAX_RECORDS});
+    ASSERT_EQ(store.records_.size(), seeded.size());
+    ASSERT_EQ(store.records_.front().record.psk_id, seeded[2].psk_id)
+        << "the load must apply the stored order";
+    const auto* reserved = store.records_.data();
+
+    for (size_t i = store.records_.size(); i < RecordStore::MIN_MAX_RECORDS; ++i) {
+        auto outcome =
+            store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i))).value();
+        ASSERT_TRUE(store.store_record_superseding(outcome.record, {}));
+    }
+    EXPECT_EQ(store.records_.data(), reserved) << "filling the store up to its cap";
+
+    auto repair = store.resolve_pairing_outcome(test_peer_id("server-1")).value();
+    ASSERT_TRUE(store.store_record_superseding(repair.record, {}));
+    EXPECT_EQ(store.records_.size(), RecordStore::MIN_MAX_RECORDS);
+    EXPECT_EQ(store.records_.data(), reserved) << "a re-pair at capacity";
+
+    auto newcomer = store.resolve_pairing_outcome(test_peer_id("server-new")).value();
+    ASSERT_TRUE(store.store_record_superseding(newcomer.record, {}));
+    EXPECT_EQ(store.records_.data(), reserved) << "a new pairing at capacity";
 }
 
 // A supersede reuses the slot its own retire just freed, which is what makes "a pairing costs
@@ -589,23 +681,23 @@ TEST(RecordStore, ASupersedeReusesTheSlotItsRetireFreed) {
     RecordStore store(&provider);
 
     auto pair_with = [&store](const std::string& server_id) {
-        auto outcome = store.resolve_pairing_outcome(test_peer_id(server_id));
+        auto outcome = store.resolve_pairing_outcome(test_peer_id(server_id)).value();
         EXPECT_TRUE(store.store_record_superseding(outcome.record, {}));
         EXPECT_TRUE(store.persist_records());
-        return outcome.record.psk_id;
+        return std::string(outcome.record.psk_id.view());
     };
 
     const std::string psk_a = pair_with("server-a");  // slot 0
     const std::string psk_b = pair_with("server-b");  // slot 1
     ASSERT_TRUE(remove_record(store, psk_a));         // slot 0 is free again, and lower than 1
 
-    const int slot0_before = provider.save_attempts(persistence_keys::record_slot_key(0));
-    const int slot1_before = provider.save_attempts(persistence_keys::record_slot_key(1));
+    const int slot0_before = provider.save_attempts(slot_key(0));
+    const int slot1_before = provider.save_attempts(slot_key(1));
     const std::string psk_b2 = pair_with("server-b");
 
-    EXPECT_EQ(provider.save_attempts(persistence_keys::record_slot_key(1)) - slot1_before, 1)
+    EXPECT_EQ(provider.save_attempts(slot_key(1)) - slot1_before, 1)
         << "the superseding record must be written into the slot its own retire freed";
-    EXPECT_EQ(provider.save_attempts(persistence_keys::record_slot_key(0)) - slot0_before, 0)
+    EXPECT_EQ(provider.save_attempts(slot_key(0)) - slot0_before, 0)
         << "a supersede must not take a slot an earlier revocation freed";
     ASSERT_TRUE(stored_record_in_slot(provider, 1).has_value());
     EXPECT_EQ(stored_record_in_slot(provider, 1)->psk_id, psk_b2);
@@ -671,7 +763,7 @@ TEST(RecordStore, ARejectedWriteWarnsOnlyWhenTheNextBootCannotRebuildIt) {
         // Control: a write the next boot cannot reconstruct says so.
         {"pairing",
          [](RecordStore& store, const std::vector<SendspinPairingRecord>&) {
-             auto outcome = store.resolve_pairing_outcome(test_peer_id("server-paired"));
+             auto outcome = store.resolve_pairing_outcome(test_peer_id("server-paired")).value();
              ASSERT_TRUE(store.store_record_superseding(outcome.record, {}));
              EXPECT_FALSE(store.persist_records());
          },
@@ -719,8 +811,7 @@ TEST(RecordStore, ADuplicatePskIdInASecondSlotDoesNotOutliveARevocation) {
     SendspinPairingRecord keeper = make_client_record("server-keeper");
     SendspinPairingRecord duplicated = make_client_record("server-duplicated");
     seed_records(provider, {keeper, duplicated});
-    provider.seed_blob(persistence_keys::record_slot_key(2),
-                       record_blob(duplicated));
+    provider.seed_blob(slot_key(2), record_blob(duplicated));
 
     {
         RecordStore store(&provider);
@@ -755,8 +846,8 @@ TEST(RecordStore, EvictionFollowsPlaybackRecency) {
         std::vector<std::string> psk_ids;
         for (size_t i = 0; i < RecordStore::DEFAULT_MAX_RECORDS; ++i) {
             auto outcome =
-                store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i)));
-            psk_ids.push_back(outcome.record.psk_id);
+                store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i))).value();
+            psk_ids.emplace_back(outcome.record.psk_id.view());
             ASSERT_TRUE(store.store_record_superseding(outcome.record, {}));
         }
 
@@ -765,7 +856,7 @@ TEST(RecordStore, EvictionFollowsPlaybackRecency) {
             (void) store.note_record_played(psk_ids.front());
         }
 
-        auto overflow = store.resolve_pairing_outcome(test_peer_id("server-overflow"));
+        auto overflow = store.resolve_pairing_outcome(test_peer_id("server-overflow")).value();
         ASSERT_TRUE(store.store_record_superseding(overflow.record, {}));
 
         EXPECT_EQ(store.record_by_server_id(test_peer_id("server-0")) != nullptr,
@@ -781,12 +872,13 @@ TEST(RecordStore, EvictionFollowsPlaybackRecency) {
 TEST(RecordStore, ANewRecordIsNotTheNextVictim) {
     RecordStore store(nullptr, {.max_pairing_records = RecordStore::MIN_MAX_RECORDS});
     for (size_t i = 0; i < RecordStore::MIN_MAX_RECORDS; ++i) {
-        auto outcome = store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i)));
+        auto outcome =
+            store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i))).value();
         ASSERT_TRUE(store.store_record_superseding(outcome.record, {}));
     }
-    auto first_new = store.resolve_pairing_outcome(test_peer_id("server-new-1"));
+    auto first_new = store.resolve_pairing_outcome(test_peer_id("server-new-1")).value();
     ASSERT_TRUE(store.store_record_superseding(first_new.record, {}));
-    auto second_new = store.resolve_pairing_outcome(test_peer_id("server-new-2"));
+    auto second_new = store.resolve_pairing_outcome(test_peer_id("server-new-2")).value();
     ASSERT_TRUE(store.store_record_superseding(second_new.record, {}));
 
     EXPECT_NE(store.record_by_server_id(test_peer_id("server-new-1")), nullptr)
@@ -800,15 +892,19 @@ TEST(RecordStore, ANewRecordIsNotTheNextVictim) {
 // least recently used one.
 TEST(RecordStore, EvictionSkipsRecordsBackingOpenConnections) {
     RecordStore store(nullptr);
-    std::vector<std::string> psk_ids;
+    std::vector<IdText> psk_id_texts(RecordStore::DEFAULT_MAX_RECORDS);
+    std::vector<const IdText*> psk_ids;
     for (size_t i = 0; i < RecordStore::DEFAULT_MAX_RECORDS; ++i) {
-        auto outcome = store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i)));
-        psk_ids.push_back(outcome.record.psk_id);
+        auto outcome =
+            store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i))).value();
+        ASSERT_TRUE(psk_id_texts[i].assign(outcome.record.psk_id.view()));
+        psk_ids.push_back(&psk_id_texts[i]);
         ASSERT_TRUE(store.store_record_superseding(outcome.record, {}));
     }
 
-    auto overflow = store.resolve_pairing_outcome(test_peer_id("server-overflow"));
-    ASSERT_TRUE(store.store_record_superseding(overflow.record, {psk_ids.front()}));
+    auto overflow = store.resolve_pairing_outcome(test_peer_id("server-overflow")).value();
+    ASSERT_TRUE(store.store_record_superseding(overflow.record,
+                                               std::span<const IdText* const>(psk_ids).first(1)));
 
     EXPECT_NE(store.record_by_server_id(test_peer_id("server-0")), nullptr)
         << "the record an open connection resolves against must survive";
@@ -821,14 +917,17 @@ TEST(RecordStore, EvictionSkipsRecordsBackingOpenConnections) {
 // assertion), so the store is driven here directly.
 TEST(RecordStore, NothingEvictableRejectsTheRecord) {
     RecordStore store(nullptr);
-    std::vector<std::string> psk_ids;
+    std::vector<IdText> psk_id_texts(RecordStore::DEFAULT_MAX_RECORDS);
+    std::vector<const IdText*> psk_ids;
     for (size_t i = 0; i < RecordStore::DEFAULT_MAX_RECORDS; ++i) {
-        auto outcome = store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i)));
-        psk_ids.push_back(outcome.record.psk_id);
+        auto outcome =
+            store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i))).value();
+        ASSERT_TRUE(psk_id_texts[i].assign(outcome.record.psk_id.view()));
+        psk_ids.push_back(&psk_id_texts[i]);
         ASSERT_TRUE(store.store_record_superseding(outcome.record, {}));
     }
 
-    auto overflow = store.resolve_pairing_outcome(test_peer_id("server-overflow"));
+    auto overflow = store.resolve_pairing_outcome(test_peer_id("server-overflow")).value();
     EXPECT_FALSE(store.store_record_superseding(overflow.record, psk_ids));
     EXPECT_EQ(store.record_by_server_id(test_peer_id("server-overflow")), nullptr);
     EXPECT_EQ(store.records_.size(), RecordStore::DEFAULT_MAX_RECORDS);
@@ -840,15 +939,16 @@ TEST(RecordStore, CapacitySupersedeAtCapacityEvictsNothing) {
     RecordStore store(nullptr);
     const std::string existing_server = test_peer_id("server-existing");
 
-    auto outcome0 = store.resolve_pairing_outcome(existing_server);
+    auto outcome0 = store.resolve_pairing_outcome(existing_server).value();
     ASSERT_TRUE(store.store_record_superseding(outcome0.record, {}));
-    const std::string first_psk_id = outcome0.record.psk_id;
+    const std::string first_psk_id(outcome0.record.psk_id.view());
 
     // Fill every remaining slot with other servers' records.
     std::vector<std::string> other_psk_ids;
     for (size_t i = 1; i < RecordStore::DEFAULT_MAX_RECORDS; ++i) {
-        auto outcome = store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i)));
-        other_psk_ids.push_back(outcome.record.psk_id);
+        auto outcome =
+            store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i))).value();
+        other_psk_ids.emplace_back(outcome.record.psk_id.view());
         ASSERT_TRUE(store.store_record_superseding(outcome.record, {}));
     }
 
@@ -856,16 +956,15 @@ TEST(RecordStore, CapacitySupersedeAtCapacityEvictsNothing) {
     // record is the eviction victim and an eviction is indistinguishable from the supersede.
     (void) store.note_record_played(first_psk_id);
 
-    auto outcome1 = store.resolve_pairing_outcome(existing_server);
+    auto outcome1 = store.resolve_pairing_outcome(existing_server).value();
     EXPECT_TRUE(store.store_record_superseding(outcome1.record, {}));
 
     // Every claim below is what a handshake sees: which psk_ids still authenticate, and as whom.
     EXPECT_FALSE(store.resolve_by_psk_id(first_psk_id, PskCategory::LONG_TERM).has_value())
         << "the superseded PSK must stop authenticating";
-    auto resolved = store.resolve_by_psk_id(outcome1.record.psk_id, PskCategory::LONG_TERM);
+    auto resolved = store.resolve_by_psk_id(outcome1.record.psk_id.view(), PskCategory::LONG_TERM);
     ASSERT_TRUE(resolved.has_value());
-    ASSERT_TRUE(resolved->counterparty_id.has_value());
-    EXPECT_EQ(resolved->counterparty_id.value(), existing_server);
+    EXPECT_EQ(resolved->counterparty_id, existing_server);
     for (const std::string& psk_id : other_psk_ids) {
         EXPECT_TRUE(store.resolve_by_psk_id(psk_id, PskCategory::LONG_TERM).has_value())
             << "no other server's record may be evicted by a supersede";
@@ -901,11 +1000,15 @@ TEST(RecordStore, ConfiguredCapacityIsHonouredAboveTheProtocolFloor) {
 
         std::vector<std::string> psk_ids;
         for (size_t i = 0; i < row.effective; ++i) {
-            auto outcome = store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i)));
-            psk_ids.push_back(outcome.record.psk_id);
+            auto outcome =
+                store.resolve_pairing_outcome(test_peer_id("server-" + std::to_string(i))).value();
+            psk_ids.emplace_back(outcome.record.psk_id.view());
             ASSERT_TRUE(store.store_record_superseding(outcome.record, {}));
         }
         ASSERT_TRUE(store.persist_records());
+        EXPECT_EQ(provider.blob(persistence_keys::RECORD_ORDER).value_or(std::vector<uint8_t>{}),
+                  stored_order_through(row.effective))
+            << "the order blob must carry one byte per slot the cap allows, each filled";
         EXPECT_TRUE(store.resolve_by_psk_id(psk_ids.front(), PskCategory::LONG_TERM).has_value())
             << "nothing may be evicted before the effective cap is reached";
         EXPECT_EQ(persisted_psk_ids(provider, row.effective).size(), row.effective)
@@ -915,7 +1018,7 @@ TEST(RecordStore, ConfiguredCapacityIsHonouredAboveTheProtocolFloor) {
         EXPECT_EQ(stored_record_in_slot(provider, row.effective - 1)->psk_id, psk_ids.back())
             << "the last record stored must be the one in the highest slot";
 
-        auto overflow = store.resolve_pairing_outcome(test_peer_id("server-overflow"));
+        auto overflow = store.resolve_pairing_outcome(test_peer_id("server-overflow")).value();
         ASSERT_TRUE(store.store_record_superseding(overflow.record, {}));
         ASSERT_TRUE(store.persist_records());
         EXPECT_FALSE(store.resolve_by_psk_id(psk_ids.front(), PskCategory::LONG_TERM).has_value())
@@ -941,22 +1044,21 @@ TEST(RecordStore, ResolveByPskIdReturnsTheCategorysPskAndCounterparty) {
     RecordStore store(&provider);
 
     SendspinPairingRecord rec = make_client_record("server-X");
-    ASSERT_TRUE(store.store_record_superseding(rec, {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(rec), {}));
 
     struct Row {
         const char* name;
         std::string psk_id;
         PskCategory category;
         std::array<uint8_t, NOISE_PSK_SIZE> psk;
-        std::optional<std::string> counterparty;
+        std::string counterparty;  // Empty for a PSK bound to no server
     };
     const Row rows[] = {
         {"long-term-record", rec.psk_id, PskCategory::LONG_TERM, rec.psk, rec.server_id},
-        {"pairing-psk", pairing.psk_id, PskCategory::PAIRING, pairing.psk, std::nullopt},
+        {"pairing-psk", pairing.psk_id, PskCategory::PAIRING, pairing.psk, ""},
         // The Sentinel PSK is a constant, so it resolves on a store that has never been
         // provisioned as well as on this one.
-        {"sentinel-psk", std::string(SENTINEL_PSK_ID), PskCategory::SENTINEL, SENTINEL_PSK,
-         std::nullopt},
+        {"sentinel-psk", std::string(SENTINEL_PSK_ID), PskCategory::SENTINEL, SENTINEL_PSK, ""},
     };
 
     for (const Row& row : rows) {
@@ -983,7 +1085,7 @@ TEST(RecordStore, DeclaredCategoryPicksBetweenTwoPsksWithTheSamePskId) {
     provider.seed_blob(persistence_keys::PAIRING_PSK, blob_bytes(encode_pairing_psk(p)));
 
     RecordStore store(&provider);
-    store.store_record_superseding(rec, {});
+    store.store_record_superseding(PairingRecord(rec), {});
 
     auto as_long_term = store.resolve_by_psk_id(rec.psk_id, PskCategory::LONG_TERM);
     ASSERT_TRUE(as_long_term.has_value());
@@ -993,7 +1095,7 @@ TEST(RecordStore, DeclaredCategoryPicksBetweenTwoPsksWithTheSamePskId) {
     auto as_pairing = store.resolve_by_psk_id(rec.psk_id, PskCategory::PAIRING);
     ASSERT_TRUE(as_pairing.has_value());
     EXPECT_EQ(as_pairing->category, PskCategory::PAIRING);
-    EXPECT_FALSE(as_pairing->counterparty_id.has_value());
+    EXPECT_TRUE(as_pairing->counterparty_id.empty());
 }
 
 // A psk_id the client holds only under another category is a lookup miss, not a match
@@ -1004,7 +1106,7 @@ TEST(RecordStore, ResolveMissesAPskIdHeldUnderAnotherCategory) {
     RecordStore store(&provider);
 
     SendspinPairingRecord rec = make_client_record("server-X");
-    store.store_record_superseding(rec, {});
+    store.store_record_superseding(PairingRecord(rec), {});
     ASSERT_TRUE(store.pairing_psk().has_value());
     const std::string pairing_psk_id = store.pairing_psk()->psk_id;
 
@@ -1047,7 +1149,7 @@ TEST(RecordStore, RecordByServerIdFindsStoredPubkeyRecord) {
     RecordStore store(nullptr);
 
     SendspinPairingRecord rec = make_client_record("server-X");
-    store.store_record_superseding(rec, {});
+    store.store_record_superseding(PairingRecord(rec), {});
 
     const auto* found = store.record_by_server_id(test_peer_id("server-X"));
     ASSERT_NE(found, nullptr);
@@ -1067,8 +1169,8 @@ TEST(RecordStore, RecordByServerIdFindsStoredPubkeyRecord) {
 TEST(RecordStore, NoteRecordPlayedOnAnAbsentPskIdIsNoOp) {
     RecordStore store(nullptr);
     SendspinPairingRecord present = make_client_record("server-A");
-    ASSERT_TRUE(store.store_record_superseding(present, {}));
-    ASSERT_TRUE(store.store_record_superseding(make_client_record("server-B"), {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(present), {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(make_client_record("server-B")), {}));
 
     EXPECT_FALSE(store.note_record_played("does-not-exist"))
         << "an absent psk_id must not ask for a record write";
@@ -1085,8 +1187,8 @@ TEST(RecordStore, RemoveRecordAndList) {
 
     SendspinPairingRecord a = make_client_record("server-A");
     SendspinPairingRecord b = make_client_record("server-B");
-    store.store_record_superseding(a, {});
-    store.store_record_superseding(b, {});
+    store.store_record_superseding(PairingRecord(a), {});
+    store.store_record_superseding(PairingRecord(b), {});
 
     // Both records are now findable.
     EXPECT_NE(store.record_by_psk_id(a.psk_id), nullptr);
@@ -1111,14 +1213,14 @@ TEST(RecordStore, RemoveRecordAndList) {
 /// slot it is about to overwrite to decide.
 class RejectingDeleteProvider : public InMemoryPersistenceProvider {
 public:
-    bool save_blob(const std::string& key, const uint8_t* data, size_t len) override {
+    bool write_blob(std::string_view key, std::span<const uint8_t> data) override {
         if (is_record_key(key) && key != persistence_keys::RECORD_ORDER) {
-            auto previous = this->blob(key);
+            auto previous = this->blob(std::string(key));
             auto held = previous.has_value()
                             ? decode_pairing_record(previous->data(), previous->size())
                             : std::nullopt;
             if (held.has_value()) {
-                auto incoming = decode_pairing_record(data, len);
+                auto incoming = decode_pairing_record(data.data(), data.size());
                 if (!incoming.has_value() || incoming->psk_id != held->psk_id) {
                     this->remove_attempts.push_back(held->psk_id);
                     if (this->refuse_delete) {
@@ -1127,7 +1229,7 @@ public:
                 }
             }
         }
-        return InMemoryPersistenceProvider::save_blob(key, data, len);
+        return InMemoryPersistenceProvider::write_blob(key, data);
     }
 
     bool refuse_delete{true};
@@ -1159,7 +1261,7 @@ TEST(RecordStore, RemoveRecordErasesFromMemoryAndReportsWhetherTheDeleteIsDurabl
         RecordStore store(&provider);
 
         SendspinPairingRecord a = make_client_record("server-A");
-        ASSERT_TRUE(store.store_record_superseding(a, {}));
+        ASSERT_TRUE(store.store_record_superseding(PairingRecord(a), {}));
         ASSERT_TRUE(store.persist_records());
         ASSERT_NE(store.record_by_psk_id(a.psk_id), nullptr);
 
@@ -1181,11 +1283,11 @@ TEST(RecordStore, SupersedeErasesFromMemoryAndTheFlushFailsWhenTheProviderRefuse
     RecordStore store(&provider);
 
     SendspinPairingRecord original = make_client_record("server-X");
-    ASSERT_TRUE(store.store_record_superseding(original, {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(original), {}));
     ASSERT_TRUE(store.persist_records());
 
     SendspinPairingRecord replacement = make_client_record("server-X");
-    ASSERT_TRUE(store.store_record_superseding(replacement, {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(replacement), {}));
 
     // The RAM effect precedes any provider traffic: the supersede itself asked for nothing.
     EXPECT_EQ(store.record_by_psk_id(original.psk_id), nullptr);
@@ -1207,11 +1309,11 @@ TEST(RecordStore, SupersedeIsDurableWhenTheProviderAcceptsTheFlush) {
     RecordStore store(&provider);
 
     SendspinPairingRecord original = make_client_record("server-X");
-    ASSERT_TRUE(store.store_record_superseding(original, {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(original), {}));
     ASSERT_TRUE(store.persist_records());
 
     SendspinPairingRecord replacement = make_client_record("server-X");
-    ASSERT_TRUE(store.store_record_superseding(replacement, {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(replacement), {}));
     ASSERT_TRUE(store.persist_records());
 
     RecordStore rebooted(&provider);
@@ -1220,14 +1322,14 @@ TEST(RecordStore, SupersedeIsDurableWhenTheProviderAcceptsTheFlush) {
 }
 
 // The refused delete is exactly the durability hole the bool return exists to surface: the
-// record the store kept comes back on the next start, and resolves as LONG_TERM trust again.
+// record the store kept comes back on the next start, and resolves as LONG_TERM again.
 TEST(RecordStore, RefusedDeleteLetsTheRevokedRecordReturnAfterAReboot) {
     RejectingDeleteProvider provider;
 
     SendspinPairingRecord a = make_client_record("server-A");
     {
         RecordStore store(&provider);
-        ASSERT_TRUE(store.store_record_superseding(a, {}));
+        ASSERT_TRUE(store.store_record_superseding(PairingRecord(a), {}));
         ASSERT_TRUE(store.persist_records());
         remove_record(store, a.psk_id);
         ASSERT_EQ(store.record_by_psk_id(a.psk_id), nullptr);
@@ -1367,12 +1469,12 @@ TEST(FilePersistenceProvider, KeypairPersistsAcrossReboots) {
     // "First boot": generate and persist.
     {
         FilePersistenceProvider provider(tmp.path());
-        auto loaded = provider.load_blob(persistence_keys::KEYPAIR);
-        EXPECT_FALSE(loaded.has_value()) << "No key yet on first boot";
+        std::array<uint8_t, X25519_KEY_SIZE> priv_bytes{};
+        EXPECT_FALSE(provider.read_blob(persistence_keys::KEYPAIR, priv_bytes).has_value())
+            << "No key yet on first boot";
 
         Identity id = Identity::generate().value();
-        EXPECT_TRUE(provider.save_blob(persistence_keys::KEYPAIR, id.private_bytes.data(),
-                                       id.private_bytes.size()));
+        EXPECT_TRUE(provider.write_blob(persistence_keys::KEYPAIR, id.private_bytes));
         client_id_first = id.peer_id();
         pub_first = id.public_bytes;
     }
@@ -1380,12 +1482,9 @@ TEST(FilePersistenceProvider, KeypairPersistsAcrossReboots) {
     // "Reboot": reload and verify same keypair.
     {
         FilePersistenceProvider provider(tmp.path());
-        auto loaded = provider.load_blob(persistence_keys::KEYPAIR);
-        ASSERT_TRUE(loaded.has_value()) << "Key should be present after first boot";
-        ASSERT_EQ(loaded->size(), 32u);
-
-        std::array<uint8_t, 32> priv_bytes{};
-        std::copy(loaded->begin(), loaded->end(), priv_bytes.begin());
+        std::array<uint8_t, X25519_KEY_SIZE> priv_bytes{};
+        ASSERT_EQ(provider.read_blob(persistence_keys::KEYPAIR, priv_bytes), 32u)
+            << "Key should be present after first boot";
         Identity rehydrated = Identity::from_private_bytes(priv_bytes).value();
         EXPECT_EQ(rehydrated.public_bytes, pub_first);
         EXPECT_EQ(rehydrated.peer_id(), client_id_first);
@@ -1485,8 +1584,7 @@ TEST(FilePersistenceProvider, PairingRecordRoundTrip) {
 
     SendspinPairingRecord rec = make_client_record("server-X");
     const std::vector<uint8_t> encoded = record_blob(rec);
-    EXPECT_TRUE(
-        provider.save_blob(persistence_keys::record_slot_key(0), encoded.data(), encoded.size()));
+    EXPECT_TRUE(provider.write_blob(persistence_keys::RecordSlotKey(0).view(), encoded));
 
     auto decoded = stored_record_in_slot(provider, 0);
     ASSERT_TRUE(decoded.has_value());
@@ -1499,15 +1597,14 @@ TEST(FilePersistenceProvider, LastPlayedServerIdRoundTrip) {
     TempFile tmp;
     FilePersistenceProvider provider(tmp.path());
 
-    EXPECT_FALSE(provider.load_blob(persistence_keys::LAST_PLAYED).has_value());
+    std::array<uint8_t, persistence_keys::LAST_PLAYED_SIZE> loaded{};
+    EXPECT_FALSE(provider.read_blob(persistence_keys::LAST_PLAYED, loaded).has_value());
 
-    std::string server_id = "server-id-abc";
-    EXPECT_TRUE(provider.save_blob(persistence_keys::LAST_PLAYED,
-                                   reinterpret_cast<const uint8_t*>(server_id.data()),
-                                   server_id.size()));
-    auto loaded = provider.load_blob(persistence_keys::LAST_PLAYED);
-    ASSERT_TRUE(loaded.has_value());
-    EXPECT_EQ(std::string(loaded->begin(), loaded->end()), server_id);
+    const std::vector<uint8_t> server_id = blob_bytes("server-id-abc");
+    EXPECT_TRUE(provider.write_blob(persistence_keys::LAST_PLAYED, server_id));
+    const auto length = provider.read_blob(persistence_keys::LAST_PLAYED, loaded);
+    ASSERT_EQ(length, server_id.size());
+    EXPECT_TRUE(std::equal(server_id.begin(), server_id.end(), loaded.begin()));
 }
 
 // The persistence file holds plaintext secrets (static private key, long-term PSKs, Pairing PSK),
@@ -1517,10 +1614,7 @@ TEST(FilePersistenceProvider, PersistedFileIsOwnerOnly) {
     TempFile tmp;
     FilePersistenceProvider provider(tmp.path());
 
-    std::string server_id = "server-id-abc";
-    EXPECT_TRUE(provider.save_blob(persistence_keys::LAST_PLAYED,
-                                   reinterpret_cast<const uint8_t*>(server_id.data()),
-                                   server_id.size()));
+    EXPECT_TRUE(provider.write_blob(persistence_keys::LAST_PLAYED, blob_bytes("server-id-abc")));
 
     struct stat st{};
     ASSERT_EQ(::stat(tmp.path().c_str(), &st), 0);
@@ -1570,8 +1664,8 @@ TEST(RecordStoreWithFile, RemoveRecordEmptiesThePersistedSlot) {
         RecordStore store(&provider);
         SendspinPairingRecord a = make_client_record("server-A");
         SendspinPairingRecord b = make_client_record("server-B");
-        ASSERT_TRUE(store.store_record_superseding(a, {}));
-        ASSERT_TRUE(store.store_record_superseding(b, {}));
+        ASSERT_TRUE(store.store_record_superseding(PairingRecord(a), {}));
+        ASSERT_TRUE(store.store_record_superseding(PairingRecord(b), {}));
         ASSERT_TRUE(store.persist_records());
         a_psk_id = a.psk_id;
         b_psk_id = b.psk_id;
@@ -1604,7 +1698,7 @@ TEST(RecordStore, ResolvePairingOutcomeNormal) {
     RecordStore store(nullptr);
 
     const std::string server_id = test_peer_id("server-pair-test");
-    auto outcome = store.resolve_pairing_outcome(server_id);
+    auto outcome = store.resolve_pairing_outcome(server_id).value();
 
     // PSK must be non-zero (randomly generated).
     bool all_zero = true;
@@ -1629,11 +1723,11 @@ TEST(RecordStore, ResolvePairingOutcomeNormal) {
 TEST(RecordStore, ResolvePairingOutcomeMintsOnAFullStore) {
     RecordStore store(nullptr, {.max_pairing_records = RecordStore::MIN_MAX_RECORDS});
     for (size_t i = 0; i < RecordStore::MIN_MAX_RECORDS; ++i) {
-        ASSERT_TRUE(
-            store.store_record_superseding(make_client_record("server-" + std::to_string(i)), {}));
+        const PairingRecord record(make_client_record("server-" + std::to_string(i)));
+        ASSERT_TRUE(store.store_record_superseding(record, {}));
     }
 
-    auto outcome = store.resolve_pairing_outcome(test_peer_id("server-new"));
+    auto outcome = store.resolve_pairing_outcome(test_peer_id("server-new")).value();
 
     EXPECT_EQ(outcome.record.server_id, test_peer_id("server-new"));
     EXPECT_EQ(outcome.record.psk_id, psk_id_for(outcome.psk));
@@ -1647,7 +1741,7 @@ TEST(RecordStore, ResolvePairingOutcomeThenStore) {
     RecordStore store(nullptr);
 
     const std::string server_id = test_peer_id("server-store-after");
-    auto outcome = store.resolve_pairing_outcome(server_id);
+    auto outcome = store.resolve_pairing_outcome(server_id).value();
 
     // Simulate the ack path: store the pending record.
     store.store_record_superseding(outcome.record, {});
@@ -1657,7 +1751,7 @@ TEST(RecordStore, ResolvePairingOutcomeThenStore) {
     EXPECT_EQ(stored->psk_id, outcome.record.psk_id);
     EXPECT_EQ(stored->psk, outcome.psk);
 
-    auto resolved = store.resolve_by_psk_id(stored->psk_id, PskCategory::LONG_TERM);
+    auto resolved = store.resolve_by_psk_id(stored->psk_id.view(), PskCategory::LONG_TERM);
     ASSERT_TRUE(resolved.has_value());
     EXPECT_EQ(resolved->category, PskCategory::LONG_TERM);
 }
@@ -1707,7 +1801,8 @@ TEST(PlayerRoleOutputDelay, PersistsAsANativeUint16) {
 // reinterpreting garbage as a number.
 TEST(PlayerRoleOutputDelay, InvalidPersistedValueIsTreatedAsAbsent) {
     InMemoryPersistenceProvider provider;
-    provider.seed_blob(persistence_keys::OUTPUT_DELAY, blob_bytes("not-a-number"));
+    // Shorter than OUTPUT_DELAY_SIZE, so the provider hands it over and the role must reject it.
+    provider.seed_blob(persistence_keys::OUTPUT_DELAY, {0x42});
 
     SendspinClientConfig config;
     config.name = "output-delay-invalid-test";
@@ -1784,8 +1879,67 @@ TEST(SendspinClientStart, RejectsUnusableConfiguredPairingSecrets) {
     }
 }
 
+// start() fails closed on an application-specific role it would advertise malformed: a name
+// without the leading `_` (README.md "Application-Specific Roles"), a name listed twice, a support
+// object that is not one JSON object, or one that puts client/hello over the 16384 bytes
+// messaging.md "client/hello" allows. The role checks run before the identity is generated; the
+// hello is measured once the roles have started.
+TEST(SendspinClientStart, RejectsMalformedApplicationRoles) {
+    struct Row {
+        const char* name;
+        std::vector<SendspinApplicationRole> roles;
+        bool expect_started;
+        bool expect_identity;
+    };
+    const Row rows[] = {
+        {"no leading underscore", {{"acme_display@v1", std::nullopt}}, false, false},
+        {"listed twice", {{"_acme_display@v1", std::nullopt}, {"_acme_display@v1", std::nullopt}},
+         false, false},
+        {"support not an object", {{"_acme_display@v1", std::string("[1]")}}, false, false},
+        {"hello over 16384 bytes",
+         {{"_acme_display@v1", R"({"a":")" + std::string(16384, 'x') + R"("})"}},
+         false,
+         true},
+        {"Control: two roles, one with support",
+         {{"_acme_display@v1", std::string(R"({"port":8930})")}, {"_acme_display@v2", std::nullopt}},
+         true,
+         true},
+    };
+
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        InMemoryPersistenceProvider provider;
+        SendspinClientConfig config;
+        config.name = "application-role-validation";
+        config.application_roles = row.roles;
+        SendspinClient client(std::move(config));
+        client.set_persistence_provider(&provider);
+
+        EXPECT_EQ(client.start(), row.expect_started);
+        EXPECT_EQ(client.is_started(), row.expect_started);
+        EXPECT_EQ(provider.save_attempts(persistence_keys::KEYPAIR) > 0, row.expect_identity);
+        client.stop();
+    }
+}
+
+namespace {
+
+/// The characters of a token a getter returned, nullopt for none.
+std::optional<std::string> token_text(
+    const std::optional<std::array<char, SendspinClient::PAIRING_TOKEN_LENGTH>>& token) {
+    if (!token.has_value()) {
+        return std::nullopt;
+    }
+    return std::string(token->data(), token->size());
+}
+
+}  // namespace
+
 // start() hands SendspinClientConfig::pairing_psk to the store, so the pairing token the operator
-// is shown carries the configured key rather than the one the provider holds.
+// is shown carries the configured key rather than the one the provider holds. Each getter returns
+// the token the library's builder makes from the client's public key and the PSK the getter
+// names, and the deprecated std::string getters the same characters; before start() every one is
+// nullopt.
 TEST(SendspinClientIdentity, PairingTokenCarriesTheConfiguredPairingPsk) {
     const SendspinPairingPsk stored = make_pairing_psk();
     const std::array<uint8_t, NOISE_PSK_SIZE> configured = make_random_psk();
@@ -1802,11 +1956,27 @@ TEST(SendspinClientIdentity, PairingTokenCarriesTheConfiguredPairingPsk) {
         }
         SendspinClient client(std::move(config));
         client.set_persistence_provider(&provider);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        EXPECT_FALSE(client.client_pairing_token().has_value());
+        EXPECT_FALSE(client.pairing_token_for(configured).has_value());
+        EXPECT_FALSE(client.pairing_token().has_value());
+        EXPECT_FALSE(client.format_pairing_token(configured).has_value());
         ASSERT_TRUE(client.start());
 
-        const auto expected = client.format_pairing_token(configure ? configured : stored.psk);
-        ASSERT_TRUE(expected.has_value());
-        EXPECT_EQ(client.pairing_token(), expected);
+        const std::optional<std::array<uint8_t, X25519_KEY_SIZE>> client_key =
+            public_key_from_peer_id(client.client_id());
+        ASSERT_TRUE(client_key.has_value());
+        const std::string stored_token(format_pairing_token(*client_key, stored.psk).view());
+        const std::string configured_token(format_pairing_token(*client_key, configured).view());
+        const std::string& in_use = configure ? configured_token : stored_token;
+        EXPECT_EQ(token_text(client.client_pairing_token()), in_use);
+        EXPECT_EQ(client.pairing_token(), in_use);
+        EXPECT_EQ(token_text(client.pairing_token_for(stored.psk)), stored_token);
+        EXPECT_EQ(client.format_pairing_token(stored.psk), stored_token);
+        EXPECT_EQ(token_text(client.pairing_token_for(configured)), configured_token);
+        EXPECT_EQ(client.format_pairing_token(configured), configured_token);
+#pragma GCC diagnostic pop
         client.stop();
     }
 }
@@ -1859,6 +2029,10 @@ TEST(PskZeroization, EveryPskCarryingStructWipesOnDestruction) {
         expect_psk_wiped_on_destruction<ResolvedPsk>();
     }
     {
+        SCOPED_TRACE("PairingRecord");
+        expect_psk_wiped_on_destruction<PairingRecord>();
+    }
+    {
         SCOPED_TRACE("RecordStore::PairingOutcome");
         expect_psk_wiped_on_destruction<RecordStore::PairingOutcome>();
     }
@@ -1869,7 +2043,7 @@ TEST(PskZeroization, EveryPskCarryingStructWipesOnDestruction) {
 // ESP the write is an NVS commit of tens of milliseconds; holding the lock across it stalls the
 // protocol task for the length of a flash commit.
 //
-// The provider below parks inside save_blob() until this test releases it, which is the whole of
+// The provider below parks inside write_blob() until this test releases it, which is the whole of
 // that commit window held open. An unpair issued in that window must still return: it is waited
 // on with no timeout, so a regression hangs rather than turning a loaded runner into a failure,
 // and the watchdog in tests/main.cpp names the test.
@@ -1877,7 +2051,7 @@ namespace {
 
 class BlockingRecordsProvider : public SendspinPersistenceProvider {
 public:
-    bool save_blob(const std::string& key, const uint8_t* /*data*/, size_t /*len*/) override {
+    bool write_blob(std::string_view key, std::span<const uint8_t> /*data*/) override {
         if (!is_record_key(key)) {
             return true;  // Only a record write is under test; provisioning must not park.
         }
@@ -1916,7 +2090,7 @@ TEST(RecordStoreConcurrency, AMutatorRunsWhileARecordsWriteIsInFlight) {
 
     SendspinPairingRecord record = make_client_record("blocking-write-server");
     const std::string psk_id = record.psk_id;
-    ASSERT_TRUE(store.store_record_superseding(std::move(record), {}));
+    ASSERT_TRUE(store.store_record_superseding(PairingRecord(record), {}));
 
     // The main loop's deferred flush of that RAM-only insert: the one call that reaches the
     // provider here.

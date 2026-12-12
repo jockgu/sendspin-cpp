@@ -56,6 +56,7 @@ extern "C" {
 }
 
 #include <ArduinoJson.h>
+#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
@@ -87,10 +88,10 @@ public:
 
 // Seeds the client's RecordStore with known LONG_TERM records (server-side pairing is not under
 // test here) so a fake server that knows the same psk_id/psk resolves to PskCategory::LONG_TERM,
-// matching the trust category the admission tests need. Optionally also seeds the last-played
+// matching the PSK category the admission tests need. Optionally also seeds the last-played
 // server_id that the rank-0 arbitration tiebreak keys on.
 //
-// save_blob is left at the base class's rejecting default: nothing here is meant to
+// write_blob is left at the base class's rejecting default: nothing here is meant to
 // observe writes, and a store that accepted them would let a test's own traffic (a playback
 // recency flush, the keypair save) mutate the seed mid-run. Tests that need to observe or shape a write
 // bring their own provider.
@@ -107,13 +108,14 @@ public:
         this->last_played_server_id_ = std::move(server_id);
     }
 
-    std::optional<std::vector<uint8_t>> load_blob(const std::string& key) override {
+    std::optional<size_t> read_blob(std::string_view key, std::span<uint8_t> out) override {
         if (is_record_key(key)) {
-            return seeded_record_blob(this->records_, key);
+            return serve_blob(seeded_record_blob(this->records_, key), out);
         }
         if (key == persistence_keys::LAST_PLAYED && !this->last_played_server_id_.empty()) {
             // Stored as the public key the id encodes.
-            return blob_bytes(public_key_from_peer_id(this->last_played_server_id_).value());
+            return serve_blob(
+                blob_bytes(public_key_from_peer_id(this->last_played_server_id_).value()), out);
         }
         return std::nullopt;
     }
@@ -148,6 +150,28 @@ inline void pump_for(SendspinClient& client, int duration_ms) {
         client.loop();
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+}
+
+/// The server_id server_information() reports, nullopt for none, after one loop(): the protocol
+/// task hands the main loop a changed server before it moves the connected flag a test waited
+/// on, so that loop() takes it. Expects get_server_information() to carry the same id and name,
+/// so it is for a test whose connections have settled.
+inline std::optional<std::string> refreshed_server_id(SendspinClient& client) {
+    client.loop();
+    const std::optional<ServerInformation> info = client.server_information();
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    const std::optional<ServerInformationObject> deprecated = client.get_server_information();
+#pragma GCC diagnostic pop
+    EXPECT_EQ(info.has_value(), deprecated.has_value());
+    if (!info.has_value()) {
+        return std::nullopt;
+    }
+    if (deprecated.has_value()) {
+        EXPECT_EQ(info->server_id, deprecated->server_id);
+        EXPECT_EQ(info->name, deprecated->name);
+    }
+    return std::string(info->server_id);
 }
 
 /// Waits for pred() without pumping the client: for observations on a fake peer after the client
@@ -496,13 +520,17 @@ struct FakeEncryptedServerOptions {
     bool withhold_pair_finalize_ack{false};
     // When true, every client/time is answered with a server/time whose clock is the client's
     // own plus server_clock_offset_us (both sides read platform_time_us()). Off by default: a
-    // peer that never answers keeps the time burst open, which the liveness and
-    // high-performance-hold tests rely on.
+    // peer that never answers stays silent, which the liveness tests rely on; each burst then
+    // ends only as its messages' waits run out.
     bool answer_time{false};
     // How far the answered server clock runs ahead of the client's. Nonzero lets a test tell a
     // timestamp mapped onto the server clock from one left on the client's.
     int64_t server_clock_offset_us{0};
 };
+
+/// The name every FakeEncryptedServer sends in server/hello. Longer than the 22 characters libc++
+/// keeps inline, so a heap copy of it shows in the allocation test under either standard library.
+inline constexpr const char* FAKE_SERVER_HELLO_NAME = "Fake Encrypted Server Under Test";
 
 class FakeEncryptedServer : public NoiseInitiatorFixtureBase {
 public:
@@ -510,7 +538,7 @@ public:
                         std::string psk_id, std::array<uint8_t, NOISE_PSK_SIZE> psk,
                         FakeEncryptedServerOptions options = {})
         : NoiseInitiatorFixtureBase(std::move(suite_name), server_identity, std::move(psk_id), psk,
-                                    "Fake Encrypted Server",
+                                    FAKE_SERVER_HELLO_NAME,
                                     options.psk_category.value_or("")),
           options_(std::move(options)) {
         this->ws_.setUrl(url);
@@ -602,6 +630,13 @@ public:
     std::optional<std::string> learned_psk_id() const {
         std::lock_guard<std::mutex> lock(this->pair_mutex_);
         return this->learned_psk_id_;
+    }
+
+    // The hash of the most recent completed Noise handshake, which a pairing-code attempt binds
+    // its code and CPace sid to (pairing.md "PAKE").
+    std::array<uint8_t, 32> handshake_hash() const {
+        std::lock_guard<std::mutex> lock(this->crypto_mutex_);
+        return this->prior_h_;
     }
 
     // Sends an arbitrary application JSON message over the active encrypted session.
@@ -778,7 +813,7 @@ private:
         if (std::strcmp(type, "client/goodbye") == 0) {
             // A goodbye in CLEARTEXT, before any Noise transport exists: the client rejected the
             // connection at accept (a full nursery), so it never installed a handshake driver and
-            // send_app_json() fell back to a plain text frame. The encrypted counterpart of this
+            // send_json() fell back to a plain text frame. The encrypted counterpart of this
             // branch lives in handle_binary().
             std::lock_guard<std::mutex> glock(this->goodbye_mutex_);
             this->goodbye_reason_ = doc["payload"]["reason"] | "";
@@ -1207,7 +1242,7 @@ private:
 // ============================================================================
 //
 // One copy of each, because a per-file copy is where two suites quietly start disagreeing about
-// what the library does. Every callback here except on_audio_write() and on_loudness() is fired
+// what the library does. Every callback here except on_audio_output() and on_loudness() is fired
 // from SendspinClient::loop(), which in these suites is the test thread itself, so its counts are
 // plain ints; those two are reached from a role thread and are atomic.
 
@@ -1218,9 +1253,10 @@ private:
 class CountingPlayerListener : public PlayerRoleListener {
 public:
     /// The sync task's own thread writes here, unlike the callbacks below.
-    size_t on_audio_write(uint8_t* /*data*/, size_t length, uint32_t /*timeout_ms*/) override {
+    size_t on_audio_output(std::span<const uint8_t> pcm, const AudioFormat& /*format*/,
+                           uint32_t /*timeout_ms*/) override {
         this->audio_writes.fetch_add(1);
-        return length;
+        return pcm.size();
     }
     void on_stream_start() override {
         ++this->stream_starts;
@@ -1237,7 +1273,7 @@ public:
 /// Records what each metadata update carried, and counts the clears behind a teardown.
 class RecordingMetadataListener : public MetadataRoleListener {
 public:
-    void on_metadata(const ServerMetadataStateObject& metadata) override {
+    void on_track_metadata(const TrackMetadata& metadata) override {
         this->last_title = metadata.title.value_or("");
         this->last_artist = metadata.artist.value_or("");
         this->last_had_progress = metadata.progress.has_value();
@@ -1277,16 +1313,20 @@ public:
     void on_loudness(int64_t /*client_timestamp*/, uint16_t /*loudness*/) override {
         this->loudness.fetch_add(1);
     }
-    void on_visualizer_stream_start(const ServerVisualizerStreamObject& /*stream*/) override {
+    void on_visualizer_stream_started(const VisualizerStream& /*stream*/) override {
         ++this->stream_starts;
     }
     void on_visualizer_stream_end() override {
         ++this->stream_ends;
     }
+    void on_visualizer_stream_clear() override {
+        ++this->stream_clears;
+    }
 
     std::atomic<size_t> loudness{0};
     int stream_starts{0};
     int stream_ends{0};
+    int stream_clears{0};
 };
 
 // ============================================================================
